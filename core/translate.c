@@ -226,8 +226,16 @@ static void link_here(Emit *e, uint32_t at, int from_cold) {
     plink(e, at, from_cold, e->n, e->in_cold);
 }
 
-/* ldr xR, =value */
+/* ldr xR, =value (or movz/movn for 16-bit constants) */
 static void put_lit(Emit *e, int reg, uint64_t value) {
+    if (value <= 0xffffull) {
+        put(e, 0xd2800000u | ((uint32_t)value << 5) | (uint32_t)reg); /* movz xR, #value */
+        return;
+    }
+    if (~value <= 0xffffull) {
+        put(e, 0x92800000u | ((uint32_t)(~value) << 5) | (uint32_t)reg); /* movn xR, #~value */
+        return;
+    }
     e->pool[e->npool] = value;
     e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x58000000u | reg);
@@ -2254,7 +2262,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
        way into a block (hv_enter, chains, the caches) comes through word 0. */
     put(e, HV_BLOCK_NOP);
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
-    plan_groups(e, code, max, b->va);
+    if (!nogroup) plan_groups(e, code, max, b->va);
+    else e->ngrp = 0;
     uint32_t i = 0;
     int ended = 0;
     while (i < max && !ended) {

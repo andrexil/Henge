@@ -705,7 +705,7 @@ static inline int hv_block_dying(const HvMachine *m, const HvBlock *b) {
 static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
     for (uint32_t i = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); i;) {
         HvBlock *b = &m->blocks[i - 1];
-        if (b->va == va && b->pa == pa && b->flags == flags && __atomic_load_n(&b->gen, __ATOMIC_ACQUIRE) == gen && !hv_block_dying(m, b)) return b;
+        if (b->va == va && b->pa == pa && b->flags == flags && __atomic_load_n(&b->gen, __ATOMIC_RELAXED) == gen && !hv_block_dying(m, b)) return b;
         i = __atomic_load_n(&b->hash_next, __ATOMIC_ACQUIRE);
     }
     return NULL;
@@ -988,6 +988,7 @@ uint64_t hv_jit_words_live(const HvMachine *m); /* hv_jit_words_used less the re
 static inline int hv_jit_zone_of(const HvMachine *m, const void *pc) {
     uint64_t off = (uint64_t)((const uint8_t *)pc - (const uint8_t *)m->jit.base) / 4;
     if ((const uint8_t *)pc < (const uint8_t *)m->jit.base || off >= m->jit.capacity || !m->zone_words) return -1;
+    if (m->nzones <= 1) return 0;
     uint64_t z = off / m->zone_words;
     return z < (uint64_t)m->nzones ? (int)z : -1;
 }

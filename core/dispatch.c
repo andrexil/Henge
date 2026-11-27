@@ -1139,7 +1139,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->va == va && !hv_block_dying(m, c) && c->pa == pa && c->flags == flags &&
+    if (c && !hv_block_dying(m, c) && c->pa == pa && c->flags == flags &&
         __atomic_load_n(&c->ram->page_gen[c->pg], __ATOMIC_ACQUIRE) == __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE)) {
         cpu->pc_state->zone_hits[c->zone]++; /* which zones are in use (make_room) */
         hv_block_entered(c);
@@ -1415,7 +1415,7 @@ static void sample_zone(HvCpu *cpu) {
     int kernel = flags & HV_BLOCK_EL1;
     if ((int)((va >> 55) & 1) == kernel && !(va & 3)) { /* the branch cache first: it is this address space's */
         uint64_t tag = va ^ cpu->ijc_salt[kernel];
-        uint64_t *ent = p->ijc + (size_t)hv_ijc_table(flags) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+        uint64_t *ent = (uint64_t *)(uintptr_t)cpu->ijc_tab[hv_ijc_table(flags)] + (size_t)hv_ijc_index(tag) * 2;
         code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     }
     if (!code && p->jc[j].va == va && p->jc[j].b && p->jc[j].b->flags == flags) code = p->jc[j].b->code;
@@ -1445,7 +1445,7 @@ static void *fast_resume(HvCpu *cpu) {
     uint64_t va = cpu->pc;
     if (__builtin_expect((int)((va >> 55) & 1) != kernel || (va & 3), 0)) return NULL;
     uint64_t tag = va ^ cpu->ijc_salt[kernel];
-    uint64_t *ent = p->ijc + (size_t)hv_ijc_table(flags) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    uint64_t *ent = (uint64_t *)(uintptr_t)cpu->ijc_tab[hv_ijc_table(flags)] + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (__builtin_expect(code != NULL, 1)) {
         int z = hv_jit_zone_of(m, code);
@@ -1610,9 +1610,13 @@ static int wait_for_interrupt(HvCpu *cpu) {
     if (p->irq_line || p->fiq_line) return 0;
     if (!m->tick) return -1; /* nothing could ever wake us */
     uint64_t now = mach_absolute_time();
-    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
+    if (deadline && deadline <= now) {
+        m->tick(m, cpu);
+        return 0;
+    }
+    uint64_t wait_ticks = deadline ? deadline - now : 240000; /* the counter runs at 24 MHz */
     if (wait_ticks > 240000) wait_ticks = 240000;
-    uint64_t t0 = mach_absolute_time();
+    uint64_t t0 = now;
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);
@@ -2602,7 +2606,7 @@ static int run_loop(HvCpu *cpu, int one) {
             continue;
         }
         last_fault = ~0ull;
-        uint32_t gen0 = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+        uint32_t gen0 = __atomic_load_n(&m->jit_gen, __ATOMIC_RELAXED);
         int once;
         uint32_t flags = (pending_chain && cpu->pc == chain_pc) ? chain_flags : block_flags(cpu);
         HvBlock *b = lookup(cpu, cpu->pc, pa, flags, code, avail, &once);
@@ -2628,11 +2632,11 @@ static int run_loop(HvCpu *cpu, int one) {
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
         if (!once && m->chain && !hv_at_stop(m, b->va) && (int)((b->va >> 55) & 1) == kernel) {
-            HvPerCpu *pcs = cpu->pc_state;
-            uint64_t *t = pcs->ijc + (size_t)hv_ijc_table(b->flags) * (HV_IJC_TABLE_BYTES / 8);
+            uint64_t *t = (uint64_t *)(uintptr_t)cpu->ijc_tab[hv_ijc_table(b->flags)];
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
-            if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
+            int in_ijc_way0 = ent[0] == tag && ent[1] == (uint64_t)(uintptr_t)b->code;
+            if (why == 5 && (in_ijc_way0 || ent[0] == tag || ent[2] == tag)) {
                 why = 4; /* it was cached: not a miss */
                 static int dbg = -1, shown;
                 if (dbg < 0) dbg = getenv("HV_IJC_DEBUG") != NULL;
@@ -2677,7 +2681,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 }
                 HV_CPU_COUNT(cpu, fill_kind[kind], 1);
             }
-            if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) HV_CPU_COUNT(cpu, ijc_fills, 1);
+            if (!in_ijc_way0 && hv_ijc_fill_checked(cpu, b) && m->stats_interval) HV_CPU_COUNT(cpu, ijc_fills, 1);
         }
         /* The block before left through a chainable direct branch to this one: link them. */
         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */
@@ -2689,7 +2693,7 @@ static int run_loop(HvCpu *cpu, int one) {
            mark on lookup misses the zone's blocks and chain() refuses one. A CPU that parked in between would let
            the stop mark b's zone and a grace period pass it, then chain an exit into the zone after the hash phase
            had scanned that slot. gen_checks: park aborts if it ever does (found_unchained). */
-        if (pending_chain && !once && !m->trace && b->va == chain_pc && b->flags == chain_flags && chain_gen == __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+        if (pending_chain && !once && !m->trace && b->va == chain_pc && b->flags == chain_flags && chain_gen == __atomic_load_n(&m->jit_gen, __ATOMIC_RELAXED))
             chain(m, pending_chain, b);
         pending_chain = NULL;
         if (__builtin_expect(m->gen_checks, 0)) found_unchained = NULL;
@@ -2728,7 +2732,7 @@ static int run_loop(HvCpu *cpu, int one) {
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
             pending_chain = (uint64_t *)cpu->last_stub;
-            chain_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+            chain_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_RELAXED);
             chain_pc = cpu->pc;
             chain_flags = block_flags(cpu); /* the exiting block's state (a block ends where its state changes) */
         }

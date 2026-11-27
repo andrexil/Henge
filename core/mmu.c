@@ -1270,13 +1270,14 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
 void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = b->flags & HV_BLOCK_EL1;
-    uint64_t *t = pcs->ijc + (size_t)hv_ijc_table(b->flags) * (HV_IJC_TABLE_BYTES / 8);
+    uint32_t tab = hv_ijc_table(b->flags);
+    uint64_t *t = (uint64_t *)(uintptr_t)cpu->ijc_tab[tab];
     uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
     ent[1] = (uint64_t)(uintptr_t)b->code;
-    uint32_t tb = 1u << hv_ijc_table(b->flags);
+    uint32_t tb = 1u << tab;
     if (!(pcs->ijc_tables_used & tb)) { /* its first fill since the table was cleared or given back */
         pcs->ijc_tables_used |= tb;
         __atomic_or_fetch(&pcs->ijc_tables_held, tb, __ATOMIC_RELAXED);
@@ -1284,9 +1285,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     {   /* the page's hint: which piece has a target now */
         uint64_t key = ((b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel]) | 1;
         uint64_t bit = 1ull << ((b->va & PAGE_MASK) >> 8);
-        __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hint_slot(key)];
+        uint32_t hs = hint_slot(key);
+        __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hs];
         if (h->key == key) h->bits |= bit;
-        else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE), pcs->ijc_hint_used[kernel] |= HV_PART(hint_slot(key), 12);
+        else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE), pcs->ijc_hint_used[kernel] |= HV_PART(hs, 12);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
     /* The filters below are per page: the next fill is mostly in the same one. */
