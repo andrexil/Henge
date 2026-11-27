@@ -11,6 +11,7 @@
 #include <sys/clonefile.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -94,6 +95,86 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
         off += (uint64_t)n;
         len -= (uint64_t)n;
     }
+    __atomic_add_fetch(&d->dirty_writes, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int iov_total(const struct iovec *iov, int iovcnt, uint64_t *out) {
+    uint64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if ((uint64_t)iov[i].iov_len > UINT64_MAX - total) return -1;
+        total += (uint64_t)iov[i].iov_len;
+    }
+    *out = total;
+    return 0;
+}
+
+static int disk_rwv(int fd, uint64_t file_off, const struct iovec *iov, int iovcnt, uint64_t total, int write) {
+    struct iovec stack_iov[32];
+    struct iovec *v = iovcnt <= 32 ? stack_iov : malloc((size_t)iovcnt * sizeof *v);
+    if (!v) return -1;
+    memcpy(v, iov, (size_t)iovcnt * sizeof *v);
+    int idx = 0, rc = 0;
+    while (total) {
+        while (idx < iovcnt && v[idx].iov_len == 0) idx++;
+        if (idx >= iovcnt) { rc = -1; break; }
+        ssize_t n = write ? pwritev(fd, v + idx, iovcnt - idx, (off_t)file_off)
+                          : preadv(fd, v + idx, iovcnt - idx, (off_t)file_off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { rc = -1; break; }
+        file_off += (uint64_t)n;
+        total -= (uint64_t)n;
+        size_t adv = (size_t)n;
+        while (adv && idx < iovcnt) {
+            if (adv >= v[idx].iov_len) {
+                adv -= v[idx].iov_len;
+                idx++;
+            } else {
+                v[idx].iov_base = (uint8_t *)v[idx].iov_base + adv;
+                v[idx].iov_len -= adv;
+                adv = 0;
+            }
+        }
+    }
+    if (v != stack_iov) free(v);
+    return rc;
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    if (iovcnt <= 0) return 0;
+    uint64_t total = 0;
+    if (iov_total(iov, iovcnt, &total) != 0 || off > d->size || total > d->size - off) return -1;
+    if (!total) return 0;
+    if (total > DISK_IO_CHUNK) {
+        for (int i = 0; i < iovcnt; i++) {
+            if (hv_disk_read(d, off, iov[i].iov_base, iov[i].iov_len) != 0) return -1;
+            off += iov[i].iov_len;
+        }
+        return 0;
+    }
+    return disk_rwv(d->fd, d->offset + off, iov, iovcnt, total, 0);
+}
+
+int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    if (d->readonly) return -1;
+    if (iovcnt <= 0) return 0;
+    uint64_t total = 0;
+    if (iov_total(iov, iovcnt, &total) != 0 || off > d->size || total > d->size - off) return -1;
+    if (!total) return 0;
+    if (total > DISK_IO_CHUNK) {
+        for (int i = 0; i < iovcnt; i++) {
+            if (hv_disk_write(d, off, iov[i].iov_base, iov[i].iov_len) != 0) return -1;
+            off += iov[i].iov_len;
+        }
+        return 0;
+    }
+    if (__atomic_load_n(&d->guard, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&d->guard_users, 1, __ATOMIC_SEQ_CST);
+        HvDiskGuard *g = __atomic_load_n(&d->guard, __ATOMIC_SEQ_CST);
+        if (g) guard_claim(d, g, off, total);
+        __atomic_sub_fetch(&d->guard_users, 1, __ATOMIC_RELEASE);
+    }
+    if (disk_rwv(d->wfd >= 0 ? d->wfd : d->fd, d->offset + off, iov, iovcnt, total, 1) != 0) return -1;
     __atomic_add_fetch(&d->dirty_writes, 1, __ATOMIC_RELEASE);
     return 0;
 }

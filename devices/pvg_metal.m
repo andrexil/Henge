@@ -4442,6 +4442,18 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
     memset(bound, 0, sizeof bound);
 }
 
+static void invalidate_over_standins(HvObject *s, HvObject *const *wst_buf, uint32_t wst_n,
+                                     NSMutableSet<HvObject *> *written_standins) {
+    for (HvObject *ov in s->over) {
+        if (!ov->surface_standin) continue;
+        BOOL kept = written_standins ? [written_standins containsObject:ov] : NO;
+        if (!written_standins)
+            for (uint32_t k = 0; k < wst_n; k++)
+                if (wst_buf[k] == ov) { kept = YES; break; }
+        if (!kept) { ov->host_valid = NO; ov->guest_stale = NO; }
+    }
+}
+
 /* Returns YES if the GPU's completion gives the stamp back. */
 - (BOOL)exec:(const uint32_t *)a length:(uint32_t)len channel:(uint32_t)ch stamp:(uint32_t)stamp {
     if (atomic_load(&gpu_faulted)) { /* see gpuFailed: dropped, its stamp given back */
@@ -4485,8 +4497,9 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
     double t_begin = now_seconds();
     /* both kept to the end: segs points into them. Before anything is changed for the resources: dropped, it is as
        if the exec never came */
-    __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *copies = [NSMutableArray new];
-    __attribute__((objc_precise_lifetime)) NSMutableData *seg_data = HV_PVG_SEG_DATA((nbuf ? nbuf : 1) * sizeof(HvSeg));
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *copies = nil;
+    HvSeg stack_segs[16];
+    __attribute__((objc_precise_lifetime)) NSMutableData *seg_data = nbuf > 16 ? HV_PVG_SEG_DATA(nbuf * sizeof(HvSeg)) : nil;
     /* Each resource's object, looked up once (gfx-cost 7): the later uses, its flag 2 and 4 and video, are the same
        object, the exec's resources as they were at its start. Strong: a ref named again while encoding may be given a
        new object, and the old one is still what this exec's resource is. */
@@ -4496,7 +4509,7 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
         HvObject *__strong *grown = (__strong HvObject **)calloc(nres, sizeof(HvObject *));
         if (grown) free((void *)exec_found), exec_found = grown, exec_found_cap = nres;
     }
-    if (!seg_data || nres > exec_found_cap) {
+    if ((nbuf > 16 && !seg_data) || nres > exec_found_cap) {
         [self complain:@"no memory for an exec's command buffers: dropped"];
         return NO;
     }
@@ -4599,7 +4612,8 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
        then), and at most HV_PVG_EXEC_COPY bytes of them all an exec: they are kept to its end, so an exec naming a
        64 MB range a thousand times would otherwise hold 64 GB. */
     exec_work = 0, exec_indirect = 0, exec_over = NO, exec_left = nil;
-    HvSeg *segs = seg_data.mutableBytes;
+    HvSeg *segs = nbuf > 16 ? seg_data.mutableBytes : stack_segs;
+    uint8_t stack_buf[4096];
     uint32_t nseg = 0;
     uint64_t copied = 0;
     struct { uint64_t off, blen; uint32_t seg; } seen_buf[16];
@@ -4644,14 +4658,26 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
             break;
         }
         copied += want;
-        NSMutableData *copy = [[NSMutableData alloc] initWithLength:(NSUInteger)want];
-        if (!copy) {
-            [self complain:@"no memory for an exec's command buffers: the rest of them dropped"];
-            break;
+        const uint8_t *p;
+        if (nbuf == 1 && want <= sizeof stack_buf) {
+            if (hv_pvg_lite_task_read(lite, task, off, stack_buf, (uint32_t)want)) { [self complain:@"command buffer unreadable"]; continue; }
+            p = stack_buf;
+        } else {
+            void *raw = malloc((size_t)want);
+            if (!raw) {
+                [self complain:@"no memory for an exec's command buffers: the rest of them dropped"];
+                break;
+            }
+            if (hv_pvg_lite_task_read(lite, task, off, raw, (uint32_t)want)) {
+                free(raw);
+                [self complain:@"command buffer unreadable"];
+                continue;
+            }
+            NSData *copy = [[NSData alloc] initWithBytesNoCopy:raw length:(NSUInteger)want freeWhenDone:YES];
+            if (!copies) copies = [NSMutableArray new];
+            [copies addObject:copy];
+            p = copy.bytes;
         }
-        if (hv_pvg_lite_task_read(lite, task, off, copy.mutableBytes, (uint32_t)want)) { [self complain:@"command buffer unreadable"]; continue; }
-        [copies addObject:copy];
-        const uint8_t *p = copy.bytes;
         if (seen_n < 16) {
             seen_buf[seen_n++] = (__typeof__(seen_buf[0])){off, blen, nseg};
         } else {
@@ -4741,6 +4767,8 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
     if (e) [e endEncoding];
     pass_indirect = nil, pass_args = nil, exec_left = nil;
     id<MTLBlitCommandEncoder> back = nil;
+    HvObject *ws_buf[16], *wst_buf[16];
+    uint32_t ws_n = 0, wst_n = 0;
     NSMutableSet<HvObject *> *written_surfaces = nil, *written_standins = nil;
     for (uint32_t i = 0; i < nres; i++) {
         uint32_t rflags = res[i * 2 + 1];
@@ -4758,11 +4786,35 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
                 standin->guest_stale = NO;
         }
         if ((rflags & 2) && o->surface && (!standin || downloaded)) {
-            if (!written_surfaces) written_surfaces = [NSMutableSet new];
-            [written_surfaces addObject:o->surface];
+            if (written_surfaces) {
+                [written_surfaces addObject:o->surface];
+            } else {
+                BOOL have = NO;
+                for (uint32_t k = 0; k < ws_n; k++)
+                    if (ws_buf[k] == o->surface) { have = YES; break; }
+                if (!have) {
+                    if (ws_n < 16) ws_buf[ws_n++] = o->surface;
+                    else {
+                        written_surfaces = [NSMutableSet setWithObjects:ws_buf count:ws_n];
+                        [written_surfaces addObject:o->surface];
+                    }
+                }
+            }
             if (standin) {
-                if (!written_standins) written_standins = [NSMutableSet new];
-                [written_standins addObject:standin];
+                if (written_standins) {
+                    [written_standins addObject:standin];
+                } else {
+                    BOOL have = NO;
+                    for (uint32_t k = 0; k < wst_n; k++)
+                        if (wst_buf[k] == standin) { have = YES; break; }
+                    if (!have) {
+                        if (wst_n < 16) wst_buf[wst_n++] = standin;
+                        else {
+                            written_standins = [NSMutableSet setWithObjects:wst_buf count:wst_n];
+                            [written_standins addObject:standin];
+                        }
+                    }
+                }
             }
         }
         if (sync_after && (rflags & 4)) { /* the guest wants these back as soon as this is done */
@@ -4773,12 +4825,11 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
             o->guest_stale = NO;
         }
     }
-    for (HvObject *s in written_surfaces)
-        for (HvObject *ov in s->over)
-            if (ov->surface_standin && ![written_standins containsObject:ov]) {
-                ov->host_valid = NO;
-                ov->guest_stale = NO;
-            }
+    if (written_surfaces) {
+        for (HvObject *s in written_surfaces) invalidate_over_standins(s, wst_buf, wst_n, written_standins);
+    } else {
+        for (uint32_t s_i = 0; s_i < ws_n; s_i++) invalidate_over_standins(ws_buf[s_i], wst_buf, wst_n, written_standins);
+    }
     [back endEncoding];
     for (uint32_t i = 0; i < nres; i++) found[i] = nil;
     exec_found_n = 0;
@@ -5286,7 +5337,7 @@ static id<MTLTexture> make_resample_mid(HvReplay *r, uint32_t w, uint32_t h, BOO
         uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
         static uint32_t last_where = 0xffffffff;
         BOOL cursor_moved = (where != 0xffffffff && where != last_where);
-        if (cursor_moved) {
+        if (cursor_moved && !shown) {
             shown = YES;
             os_unfair_lock_lock(&screen_lock);
             cursor_shown = YES;
@@ -5927,11 +5978,13 @@ void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
     HvReplay *r = (__bridge HvReplay *)m;
     os_unfair_lock_lock(&r->screen_lock);
     r->cursor_shown = YES;
-    os_unfair_lock_unlock(&r->screen_lock);
-    if ([r hasDisplayLayer]) { /* no need to queue behind the guest's GPU work */
-        [r screenChanged];
-        return;
+    BOOL has_layer = r->layer != nil;
+    if (has_layer && r->screen_tex) {
+        r->screen_dirty = YES;
+        [r kickPresenter:YES];
     }
+    os_unfair_lock_unlock(&r->screen_lock);
+    if (has_layer) return; /* no need to queue behind the guest's GPU work */
     static _Atomic int queued;
     if (atomic_exchange(&queued, 1)) return; /* one is already on its way, and it will read the newest position */
     dispatch_async(r->worker, ^{

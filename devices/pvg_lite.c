@@ -1290,10 +1290,12 @@ static void vblank(HvPvgLite *p) {
             period = base_period;
         }
     }
-    uint8_t *d = hv_phys_ptr_w(p->m, p->display_pa, 0x4000);
-    if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
+    const uint8_t *dr = hv_phys_ptr_r(p->m, p->display_pa, 0x4000);
+    if (!dr || !(__atomic_load_n((const uint32_t *)(dr + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     uint64_t now = mach_absolute_time();
     if (now < next) return;
+    uint8_t *d = hv_phys_ptr_w(p->m, p->display_pa, 0x4000);
+    if (!d) return;
     if (!next || now - next >= period) next = now + period;
     else next += period;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);

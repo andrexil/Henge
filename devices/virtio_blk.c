@@ -4,6 +4,7 @@
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define F_SEG_MAX (1ull << 2)
@@ -25,6 +26,10 @@
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
 static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
+    struct iovec iov[HV_VIRTQ_MAX_SEGS];
+    uint64_t dma_addr[HV_VIRTQ_MAX_SEGS];
+    uint32_t dma_len[HV_VIRTQ_MAX_SEGS];
+    int nvec = 0;
     for (int s = 0; s < e->nseg && len; s++) {
         const HvVirtqSeg *g = &e->seg[s];
         if (g->write != writable) continue;
@@ -34,25 +39,50 @@ static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t o
         }
         uint32_t n = g->len - off;
         if (n > len) n = len;
+        if (nvec >= HV_VIRTQ_MAX_SEGS) {
+            if (writable)
+                for (int i = 0; i < nvec; i++) hv_dma_written(b->vio.m, dma_addr[i], dma_len[i]);
+            return -1;
+        }
         /* A read into guest memory claims its pages first (an auto-save's guard): the stop waits for no request
            to be under way, so a pointer taken here is never one taken before the stop and written after. */
-        int r;
         if (writable) {
             void *p = hv_phys_ptr_w(b->vio.m, g->addr + off, n);
-            if (!p) return -1;
-            r = hv_disk_read(b->disk, disk_off, p, n);
-            hv_dma_written(b->vio.m, g->addr + off, n); /* failed too: the lend ends, and part may be written */
+            if (!p) {
+                for (int i = 0; i < nvec; i++) hv_dma_written(b->vio.m, dma_addr[i], dma_len[i]);
+                return -1;
+            }
+            iov[nvec].iov_base = p;
+            iov[nvec].iov_len = n;
+            dma_addr[nvec] = g->addr + off;
+            dma_len[nvec] = n;
         } else {
             const void *p = hv_phys_ptr_r(b->vio.m, g->addr + off, n); /* a disk write only reads guest memory */
             if (!p) return -1;
-            r = hv_disk_write(b->disk, disk_off, p, n);
+            iov[nvec].iov_base = (void *)(uintptr_t)p;
+            iov[nvec].iov_len = n;
         }
-        if (r != 0) return -1;
-        disk_off += n;
+        nvec++;
         len -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (len) {
+        if (writable)
+            for (int i = 0; i < nvec; i++) hv_dma_written(b->vio.m, dma_addr[i], dma_len[i]);
+        return -1;
+    }
+    if (!nvec) return 0;
+    int r;
+    if (writable) {
+        r = nvec == 1 ? hv_disk_read(b->disk, disk_off, iov[0].iov_base, iov[0].iov_len)
+                      : hv_disk_readv(b->disk, disk_off, iov, nvec);
+        for (int i = 0; i < nvec; i++)
+            hv_dma_written(b->vio.m, dma_addr[i], dma_len[i]); /* failed too: the lend ends, and part may be written */
+    } else {
+        r = nvec == 1 ? hv_disk_write(b->disk, disk_off, iov[0].iov_base, iov[0].iov_len)
+                      : hv_disk_writev(b->disk, disk_off, iov, nvec);
+    }
+    return r != 0 ? -1 : 0;
 }
 
 static uint32_t readable(const HvVirtqElem *e) {
@@ -159,7 +189,7 @@ static void *worker(void *opaque) {
         b->inflight--;
         if (fence) b->fence = 0;
         __atomic_add_fetch(&b->completed, 1, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&b->done_cv);
+        if (!fence && b->fence && !b->inflight) pthread_cond_signal(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
         hv_machine_wake(b->vio.m);
@@ -170,9 +200,10 @@ static void *worker(void *opaque) {
 /* CPU thread: hand everything the driver made available to the worker, while the ring has room. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
-    int any = 0;
-    while (b->submitted - b->published < HV_VBLK_RING) {
-        HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
+    uint32_t popped = 0;
+    uint32_t sub = b->submitted;
+    while (sub + popped - b->published < HV_VBLK_RING) {
+        HvVblkReq *r = &b->ring[(sub + popped) % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
         if (got < 0) {
             /* A chain this model cannot follow (too many segments, or outside
@@ -187,12 +218,15 @@ static void notify(HvVirtio *v, int q) {
         }
         if (got == 0) break;
         r->q = q;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
-        any = 1;
+        popped++;
     }
-    if (any) pthread_cond_broadcast(&b->cv);
+    if (popped) {
+        pthread_mutex_lock(&b->mu);
+        __atomic_store_n(&b->submitted, sub + popped, __ATOMIC_RELEASE);
+        if (popped == 1) pthread_cond_signal(&b->cv);
+        else pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+    }
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {
