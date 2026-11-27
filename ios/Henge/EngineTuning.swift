@@ -25,6 +25,7 @@ enum EngineTuning {
         "HV_TLBT": "1",        // table-major TLB layout: 9-20% faster in benchmarks
         "HV_QOS": "ui",        // user-interactive CPU thread QoS for performance core scheduling
         "HV_SUPERBLOCKS": "1", // superblocks: forward conditional branches fall through in-block without ending the block
+        "HV_RANGE_DROP": "256", // drop range TLBIs up to 256 pages in one remote pass instead of synchronous cross-CPU IPIs
         // No HV_STATS: the engine's detailed statistics (a stats block in the log every N seconds, and the extra
         // probes behind it) are for diagnosis, opted into with HV_STATS=10 in henge-env.txt. The counters the
         // freeze and lag records use are counted per CPU without it.

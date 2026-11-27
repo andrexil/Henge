@@ -1646,7 +1646,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
         hv_big_lock(m); /* still parked: see big_lock */
         unpark(cpu);
         HV_CPU_COUNT(cpu, wfi, 1);
-        HV_CPU_COUNT(cpu, wfi_ticks, mach_absolute_time() - t0);
+        HV_CPU_COUNT(cpu, wfi_ticks, wfi_timer_now() - t0);
         m->tick(m, cpu);
         return 0;
     }
@@ -1660,7 +1660,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     hv_big_lock(m); /* still parked: see big_lock */
     unpark(cpu);
     HV_CPU_COUNT(cpu, wfi, 1);
-    HV_CPU_COUNT(cpu, wfi_ticks, mach_absolute_time() - t0);
+    HV_CPU_COUNT(cpu, wfi_ticks, wfi_timer_now() - t0);
     m->tick(m, cpu);
     return 0;
 }
