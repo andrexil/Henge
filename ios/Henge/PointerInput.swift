@@ -24,6 +24,7 @@ final class PointerInput: NSObject, UIGestureRecognizerDelegate {
     private var scrolling = false          // a scroll that began over the Mac's screen, until it ends
     private var scrollSpot = CGPoint.zero  // what is being scrolled, 0...1 across the screen
     private var scrollLast = CGPoint.zero  // the pan's translation so far
+    private var scrollScale: CGFloat = 1   // cached macPointsPerPoint * ScrollSpeed.factor for this scroll
     private var hovering = false           // the pointer is over the Mac's screen
     private var logged = 0                 // scrolls not taken, for the log
 
@@ -401,7 +402,6 @@ final class PointerInput: NSObject, UIGestureRecognizerDelegate {
     /// move of the pointer, shown on the Mac as it is on the iPad.
     @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
         guard let view, !pinching else { return }
-        let scale = macPointsPerPoint * ScrollSpeed.factor
         switch pan.state {
         case .began:
             let at = pan.location(in: view)
@@ -412,13 +412,14 @@ final class PointerInput: NSObject, UIGestureRecognizerDelegate {
             scrolling = true
             scrollSpot = hovering && absolute ? spot : unit(at)
             scrollLast = .zero
+            scrollScale = macPointsPerPoint * ScrollSpeed.factor
             scroller.end(gliding: false, at: 0) // one not ended (it shouldn't be) stops here
             // A page still gliding stops as this scroll begins, as under a trackpad (MacScroller.scroll)
             fallthrough
         case .changed:
             guard scrolling, !pinching else { return }
             let t = pan.translation(in: view)
-            let d = CGPoint(x: (t.x - scrollLast.x) * scale, y: (t.y - scrollLast.y) * scale)
+            let d = CGPoint(x: (t.x - scrollLast.x) * scrollScale, y: (t.y - scrollLast.y) * scrollScale)
             scrollLast = t
             scroller.scroll(by: d, at: CACurrentMediaTime(), from: scrollSpot)
         case .ended, .cancelled, .failed:
@@ -426,7 +427,7 @@ final class PointerInput: NSObject, UIGestureRecognizerDelegate {
             scrolling = false
             // Only a trackpad that let go moving glides on; a wheel's notches don't.
             let v = pan.allowedScrollTypesMask == .continuous && pan.state == .ended ? pan.velocity(in: view) : .zero
-            scroller.end(velocity: CGPoint(x: v.x * scale, y: v.y * scale))
+            scroller.end(velocity: CGPoint(x: v.x * scrollScale, y: v.y * scrollScale))
         default:
             break
         }
@@ -452,25 +453,32 @@ private final class PointerButtons: UIGestureRecognizer {
         allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
     }
 
+    private func indirectTouchCount(in event: UIEvent, fallback: Set<UITouch>) -> Int {
+        guard let all = event.allTouches else { return fallback.count }
+        var count = 0
+        for t in all where t.type == .indirectPointer { count += 1 }
+        return count
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        let indirectTouches = event.allTouches?.filter { $0.type == .indirectPointer } ?? touches
-        if event.buttonMask.isEmpty && (indirectTouches.count > 1 || touches.count > 1) {
+        let count = indirectTouchCount(in: event, fallback: touches)
+        if event.buttonMask.isEmpty && (count > 1 || touches.count > 1) {
             cancel()
             return
         }
         guard let first = touches.first else { return }
         touch = touch ?? first
-        owner?.pressed(first, event.buttonMask, touchCount: indirectTouches.count, began: true)
+        owner?.pressed(first, event.buttonMask, touchCount: count, began: true)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        let indirectTouches = event.allTouches?.filter { $0.type == .indirectPointer } ?? touches
-        if event.buttonMask.isEmpty && (indirectTouches.count > 1 || touches.count > 1) {
+        let count = indirectTouchCount(in: event, fallback: touches)
+        if event.buttonMask.isEmpty && (count > 1 || touches.count > 1) {
             cancel()
             return
         }
         guard let touch, touches.contains(touch) else { return }
-        owner?.pressed(touch, event.buttonMask, touchCount: indirectTouches.count, began: false) // a second button pressed or let go mid-drag
+        owner?.pressed(touch, event.buttonMask, touchCount: count, began: false) // a second button pressed or let go mid-drag
         owner?.moved(touch)
     }
 

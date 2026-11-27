@@ -84,7 +84,9 @@ final class TouchScreen {
         // think its screen a little larger than it is).
         let mm = { (points: CGFloat) in Int32((points / 132 * 25.4).rounded()) }
         guard screenPoints.width > 0, screenPoints.height > 0 else { return }
-        size = (mm(screenPoints.width), mm(screenPoints.height))
+        let next = (w: mm(screenPoints.width), h: mm(screenPoints.height))
+        guard next != size else { return }
+        size = next
         henge_vm_touchscreen_config(enabled ? 1 : 0, size.w, size.h)
     }
 

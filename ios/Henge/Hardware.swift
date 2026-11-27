@@ -186,10 +186,12 @@ final class HardwareMouse {
     private var scrollGeneration = 0
     private var cachedScrollScale: CGFloat = 0
     private var cachedScrollScaleAt: CFTimeInterval = 0
+    private var isPointerLocked = false
 
     func start() {
         lastScrollFirst = 0
         lastScrollSecond = 0
+        isPointerLocked = PointerLock.isLocked
         GCMouse.mice().forEach(attach)
         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
             if let mouse = note.object as? GCMouse { self?.attach(mouse) }
@@ -204,6 +206,7 @@ final class HardwareMouse {
             // The scene that changed comes in the user info: the notification's object isn't it (PR #35).
             let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIScene
             let locked = scene?.pointerLockState?.isLocked ?? PointerLock.isLocked
+            self?.isPointerLocked = locked
             HengeLog.log("input", "pointer lock: \(locked ? "on" : "off")")
             self?.releaseButtons() // whatever was pressed went to the other path
             self?.stopScrolling()
@@ -211,6 +214,7 @@ final class HardwareMouse {
     }
 
     func stop() {
+        isPointerLocked = false
         PointerLock.set(false)
         releaseButtons()
         stopScrolling()
@@ -246,7 +250,7 @@ final class HardwareMouse {
     /// GameController's Y runs upward. What doesn't make a whole step yet waits for the next move.
     /// Only while the pointer is locked: otherwise the iPad's own pointer is the Mac's (PointerInput).
     private func moved(_ dx: Float, _ dy: Float) {
-        guard PointerLock.isLocked else { return }
+        guard isPointerLocked else { return }
         if buttonsDown.contains(0) { movedPressed += abs(dx) + abs(dy) }
         restX += dx
         restY -= dy
@@ -296,7 +300,7 @@ final class HardwareMouse {
     /// (natural scrolling: the page follows them). A gesture is a stream of these with no end marked, so it ends
     /// once they pause.
     private func scrolled(_ first: Float, _ second: Float) {
-        guard PointerLock.isLocked else { return }
+        guard isPointerLocked else { return }
         // GameController reports both axis states when either one changes. On a
         // Magic Keyboard it calls us twice per movement, with one stale axis in
         // each call; sending both values doubles the scroll and adds sideways drift.

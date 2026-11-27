@@ -142,6 +142,7 @@ final class DirectTouch {
     private var movedAt: TimeInterval = 0     // when the finger passed the slop
     private var decideTimer: Timer?
     private var scrollSpot = CGPoint.zero     // what is being scrolled, 0...1 across the screen
+    private var scrollMacPoints = CGSize(width: 1920, height: 1080)
     private var caught = false                // the touch stopped a glide: lifting doesn't click
     private var pencilAt: CGPoint?            // where the Pencil last pointed (hovering or touching), in points
 
@@ -746,6 +747,7 @@ final class DirectTouch {
     private func startScroll() {
         gesture = .scrolling
         scrollSpot = unit(origin)
+        if !native { scrollMacPoints = macPoints }
         scroll(CGPoint(x: last.x - origin.x, y: last.y - origin.y), began: true)
     }
 
@@ -762,7 +764,7 @@ final class DirectTouch {
             henge_share_touch_scroll(began ? 1 : 2, scrollSpot.x, scrollSpot.y, dx, dy)
             return
         }
-        let scale = macPoints.height / max(screen.height, 1)
+        let scale = scrollMacPoints.height / max(screen.height, 1)
         wheel.scroll(by: CGPoint(x: lock == .vertical ? 0 : d.x * scale, y: lock == .horizontal ? 0 : d.y * scale))
     }
 

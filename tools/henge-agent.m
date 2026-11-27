@@ -385,7 +385,19 @@ static void note(NSString *text) {
     flushNotes();
 }
 
-static BOOL trusted(void) { return AXIsProcessTrusted(); }
+static BOOL trusted(void) {
+    static _Atomic uint64_t checkedAt;
+    static _Atomic BOOL cached;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = atomic_load_explicit(&checkedAt, memory_order_relaxed);
+    if (prev && now >= prev && now - prev < NSEC_PER_SEC) {
+        return atomic_load_explicit(&cached, memory_order_relaxed);
+    }
+    BOOL ok = AXIsProcessTrusted();
+    atomic_store_explicit(&cached, ok, memory_order_relaxed);
+    atomic_store_explicit(&checkedAt, now, memory_order_relaxed);
+    return ok;
+}
 
 // macOS's request for the permission, which also puts this helper in the list in System Settings.
 static void askForTrust(void) {
@@ -1508,6 +1520,11 @@ static void safetyTick(void) {
             lookAtFocus();
             return;
         }
+        if (observedPid == fieldApp && fieldApp > 0) {
+            uint64_t lastNotify = atomic_load(&lastCaretNotifyNs);
+            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (now >= lastNotify && now - lastNotify < 1500 * NSEC_PER_MSEC) return;
+        }
         if (focusMovedQuietly()) lookAtFocus();
     }
 }
@@ -2179,7 +2196,9 @@ static void watchGlide(unsigned number, CGPoint at, BOOL across, BOOL down) {
 }
 
 static void scrollLine(char phase, double x, double y, double dx, double dy) {
-    CGSize size = screenSize();
+    static CGSize cachedSize;
+    if (phase == 'b' || cachedSize.width <= 0 || cachedSize.height <= 0) cachedSize = screenSize();
+    CGSize size = cachedSize;
     dx *= size.width, dy *= size.height;
     switch (phase) {
     case 'b':
@@ -3372,12 +3391,14 @@ static int touchscreenNow(void) {
 }
 
 static void touchscreenTell(BOOL always) {
-    dispatch_async(dispatch_get_main_queue(), ^{ // NSScreen on the main thread
+    void (^work)(void) = ^{
         int now = touchscreenNow();
         if (!always && now == touchscreenSent) return;
         touchscreenSent = now;
         linkSend(now ? @"touchscreen on\n" : @"touchscreen off\n");
-    });
+    };
+    if (NSThread.isMainThread) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
 static void touchscreenRelinked(void) { touchscreenTell(YES); }
@@ -3424,6 +3445,7 @@ static CGEventRef touchTapSaw(CGEventTapProxy proxy, CGEventType type, CGEventRe
 // Main thread. Made as the helper starts, so it already sees the first touch, and again if it couldn't be
 // (Accessibility turned on since). One macOS turned off (it took too long) is turned on again.
 static BOOL touchTapReady(void) {
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27) return NO;
     if (touchTap) {
         if (!CGEventTapIsEnabled(touchTap)) CGEventTapEnable(touchTap, true);
         return CGEventTapIsEnabled(touchTap);
@@ -3666,7 +3688,7 @@ static void screenRelinked(void) { screenTell(YES); }
 static void watchScreen(void) {
     screenQueue = dispatch_queue_create("henge.screen", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_source_t timer = screenTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, screenQueue);
-    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
     dispatch_source_set_event_handler(timer, ^{ screenTell(NO); });
     dispatch_resume(timer);
     NSDistributedNotificationCenter *dnc = NSDistributedNotificationCenter.defaultCenter;
@@ -4590,7 +4612,8 @@ int main(int argc, char **argv) {
         if (!test) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
         watchFocus(); // only looks, so tests hear it too
         touchWatchQueue = dispatch_queue_create("henge.touch-watch", quick);
-        if (trusted()) touchTapReady();
+        BOOL hasTouchscreenOS = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27;
+        if (hasTouchscreenOS && trusted()) touchTapReady();
         watchTouchscreen();
         watchScreen();
         keepAwake();
@@ -4605,8 +4628,9 @@ int main(int argc, char **argv) {
             });
         }
         if (!test || getenv("HENGE_AGENT_TEST_TOOLS")) watchToolsDisk();
+        dispatch_queue_t mountQueue = dispatch_queue_create("henge.mount", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         // At login macOS mounts My Shared Files about when this starts: a moment for it before WebDAV instead.
-        if (!test) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (sharedFolderOnVolume() ? 0 : 8) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ keepMounted(); });
+        if (!test) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (sharedFolderOnVolume() ? 0 : 8) * NSEC_PER_SEC), mountQueue, ^{ keepMounted(); });
         if (!trusted() && !test) askForTrust();
         __block BOOL wasTrusted = trusted();
         if (!test) writeStatus(wasTrusted);
@@ -4614,7 +4638,7 @@ int main(int argc, char **argv) {
             (void)timer;
             if (!test) checkClipboard();
             BOOL now = trusted();
-            if (now && !touchTap) touchTapReady(); // allowed since: it watches from now on
+            if (hasTouchscreenOS && now && !touchTap) touchTapReady(); // allowed since: it watches from now on
             if (now != wasTrusted) {
                 linkSend([NSString stringWithFormat:@"trust %d\n", now ? 1 : 0]);
                 if (!test) writeStatus(now);
@@ -4622,7 +4646,10 @@ int main(int argc, char **argv) {
             wasTrusted = now;
         }];
         [NSTimer scheduledTimerWithTimeInterval:15 repeats:YES block:^(NSTimer *timer) { (void)timer; linkSend(@"p\n"); }];
-        if (!test) [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
+        if (!test) [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            dispatch_async(mountQueue, ^{ keepMounted(); });
+        }];
         [NSRunLoop.mainRunLoop run];
     }
     return 0;

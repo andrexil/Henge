@@ -1775,8 +1775,10 @@ struct SessionView: View {
                              + "(so far: to the Mac \(lostToMac), from it \(lostFromMac), too long \(tooLong)); resets to the Mac \(resets)")
                 netLost = lost
             }
-            helperRunning = Sharing.helperRunning
-            touchHelper = henge_share_touch_ready() != 0 ? 2 : henge_share_touch_linked() != 0 ? 1 : 0
+            let nextHelperRunning = Sharing.helperRunning
+            if nextHelperRunning != helperRunning { helperRunning = nextHelperRunning }
+            let nextTouchHelper = henge_share_touch_ready() != 0 ? 2 : henge_share_touch_linked() != 0 ? 1 : 0
+            if nextTouchHelper != touchHelper { touchHelper = nextTouchHelper }
             let ts = TouchScreen.status
             if ts != touchscreenStatus {
                 HengeLog.log("touch", "touchscreen status: \(ts)")
@@ -1865,8 +1867,8 @@ struct SessionView: View {
             // So while it is warm (.fair) or hot (.serious/.critical) they sleep at once, and watch again when it has cooled. Set each second: a store.
             let wfiEnabled = (UserDefaults.standard.object(forKey: EngineTuning.wfiSpinKey) as? Bool) ?? true
             let spin: Int32 = (wfiEnabled && heat.rawValue < ProcessInfo.ThermalState.fair.rawValue) ? 50 : 0
-            henge_vm_idle_spin(spin)
             if spin != Self.idleSpinSet {
+                henge_vm_idle_spin(spin)
                 if Self.idleSpinSet >= 0 || spin == 0 {
                     HengeLog.log("perf", spin == 0 ? "warm/hot: idle CPUs sleep at once (Quicker wake is off until it cools)" : "cooled: Quicker wake is on again")
                 }

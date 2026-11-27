@@ -48,6 +48,7 @@ final class MacScroller {
     private var active = false
     private var helper = false
     private var spot = CGPoint.zero
+    private var macPoints = CGSize(width: 1920, height: 1080)
     private var lock: Lock?
     private var total = CGPoint.zero
     private var samples: [(time: TimeInterval, at: CGPoint)] = []
@@ -68,7 +69,10 @@ final class MacScroller {
             wheel.reset()
             helper = DirectTouch.helperReady
             DirectTouch.stopWheelGlide() // the helper's own glide stops as this scroll begins there
-            if helper { spot = start ?? MacScreen.pointerSpot }
+            if helper {
+                spot = start ?? MacScreen.pointerSpot
+                macPoints = MacScreen.points
+            }
         }
         if lock == nil {
             lock = abs(d.y) > 1.5 * abs(d.x) ? .vertical : abs(d.x) > 1.5 * abs(d.y) ? .horizontal : .free
@@ -78,9 +82,13 @@ final class MacScroller {
         total.x += d.x
         total.y += d.y
         samples.append((time, total))
-        samples.removeAll { time - $0.time > 0.1 }
+        if let keepFrom = samples.firstIndex(where: { time - $0.time <= 0.1 }) {
+            if keepFrom > 0 { samples.removeFirst(keepFrom) }
+        } else {
+            samples.removeAll(keepingCapacity: true)
+        }
         guard helper else { return wheel.scroll(by: d) }
-        let m = MacScreen.points, at = spot
+        let m = macPoints, at = spot
         henge_share_touch_scroll(began ? 1 : 2, at.x, at.y, d.x / m.width, d.y / m.height)
     }
 
@@ -106,7 +114,7 @@ final class MacScroller {
         guard active else { return .zero }
         active = false
         guard helper else { return .zero }
-        let m = MacScreen.points, at = spot
+        let m = macPoints, at = spot
         henge_share_touch_scroll(4, at.x, at.y, v.x / m.width, v.y / m.height)
         return v
     }
@@ -123,8 +131,9 @@ final class MacScroller {
 
     private func speed(at time: TimeInterval, fling: Int) -> CGPoint {
         guard let latest = samples.last, time - latest.time < 0.05 else { return .zero }
-        let recent = samples.filter { latest.time - $0.time <= 0.045 }
-        guard recent.count >= fling, let first = recent.first else { return .zero }
+        guard let firstIdx = samples.firstIndex(where: { latest.time - $0.time <= 0.045 }) else { return .zero }
+        guard samples.count - firstIdx >= fling else { return .zero }
+        let first = samples[firstIdx]
         let dt = latest.time - first.time
         guard dt > 0.008 else { return .zero }
         return Self.glide(CGPoint(x: (latest.at.x - first.at.x) / dt, y: (latest.at.y - first.at.y) / dt))

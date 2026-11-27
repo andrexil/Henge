@@ -291,8 +291,10 @@ private struct GPUScreen: UIViewRepresentable {
         let metalLayer = view.layer as! CAMetalLayer
         // The guest's display profile is sRGB, and the presenter writes sRGB
         // values. A nil colorspace skips matching on wide-gamut iPad screens.
-        metalLayer.colorspace = matchScreenColors ? Self.srgb : nil
-        view.alpha = CGFloat(Self.alpha(brightness))
+        let targetSpace = matchScreenColors ? Self.srgb : nil
+        if metalLayer.colorspace !== targetSpace { metalLayer.colorspace = targetSpace }
+        let targetAlpha = CGFloat(Self.alpha(brightness))
+        if view.alpha != targetAlpha { view.alpha = targetAlpha }
     }
 
     /// The screen's brightness setting as the view's opacity over black.
