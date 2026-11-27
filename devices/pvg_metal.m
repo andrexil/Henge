@@ -4251,6 +4251,9 @@ typedef struct {
 
 #ifndef HV_PVG_SEG_DATA /* an exec's segments (the tests' can fail) */
 #define HV_PVG_SEG_DATA(n) [[NSMutableData alloc] initWithLength:(n)]
+#define HV_PVG_SEG_DATA_CUSTOM 0
+#else
+#define HV_PVG_SEG_DATA_CUSTOM 1
 #endif
 #define HV_PVG_EXEC_COPY (64ull << 20) /* the bytes of its command buffers an exec may copy, all told (exec:) */
 #define HV_PVG_PASS_INDIRECT 65536 /* a pass's indirect draws that are clamped (2 MB of arguments); the rest dropped */
@@ -4499,7 +4502,8 @@ static void invalidate_over_standins(HvObject *s, HvObject *const *wst_buf, uint
        if the exec never came */
     __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *copies = nil;
     HvSeg stack_segs[16];
-    __attribute__((objc_precise_lifetime)) NSMutableData *seg_data = nbuf > 16 ? HV_PVG_SEG_DATA(nbuf * sizeof(HvSeg)) : nil;
+    BOOL need_seg_data = HV_PVG_SEG_DATA_CUSTOM || nbuf > 16;
+    __attribute__((objc_precise_lifetime)) NSMutableData *seg_data = need_seg_data ? HV_PVG_SEG_DATA((nbuf ? nbuf : 1) * sizeof(HvSeg)) : nil;
     /* Each resource's object, looked up once (gfx-cost 7): the later uses, its flag 2 and 4 and video, are the same
        object, the exec's resources as they were at its start. Strong: a ref named again while encoding may be given a
        new object, and the old one is still what this exec's resource is. */
@@ -4509,7 +4513,7 @@ static void invalidate_over_standins(HvObject *s, HvObject *const *wst_buf, uint
         HvObject *__strong *grown = (__strong HvObject **)calloc(nres, sizeof(HvObject *));
         if (grown) free((void *)exec_found), exec_found = grown, exec_found_cap = nres;
     }
-    if ((nbuf > 16 && !seg_data) || nres > exec_found_cap) {
+    if ((need_seg_data && !seg_data) || nres > exec_found_cap) {
         [self complain:@"no memory for an exec's command buffers: dropped"];
         return NO;
     }
@@ -4612,7 +4616,7 @@ static void invalidate_over_standins(HvObject *s, HvObject *const *wst_buf, uint
        then), and at most HV_PVG_EXEC_COPY bytes of them all an exec: they are kept to its end, so an exec naming a
        64 MB range a thousand times would otherwise hold 64 GB. */
     exec_work = 0, exec_indirect = 0, exec_over = NO, exec_left = nil;
-    HvSeg *segs = nbuf > 16 ? seg_data.mutableBytes : stack_segs;
+    HvSeg *segs = need_seg_data ? seg_data.mutableBytes : stack_segs;
     uint8_t stack_buf[4096];
     uint32_t nseg = 0;
     uint64_t copied = 0;
