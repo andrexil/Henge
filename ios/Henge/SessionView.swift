@@ -1866,11 +1866,18 @@ struct SessionView: View {
             // warm or hot iPadOS slows everything Henge does (an iPad was "Hot" from its third minute to the end of a session).
             // So while it is warm (.fair) or hot (.serious/.critical) they sleep at once, and watch again when it has cooled. Set each second: a store.
             let wfiEnabled = (UserDefaults.standard.object(forKey: EngineTuning.wfiSpinKey) as? Bool) ?? true
-            let spin: Int32 = (wfiEnabled && heat.rawValue < ProcessInfo.ThermalState.fair.rawValue) ? 50 : 0
+            let spin: Int32
+            if !wfiEnabled || heat.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                spin = 0
+            } else if heat == .fair {
+                spin = 50
+            } else {
+                spin = 150
+            }
             if spin != Self.idleSpinSet {
                 henge_vm_idle_spin(spin)
                 if Self.idleSpinSet >= 0 || spin == 0 {
-                    HengeLog.log("perf", spin == 0 ? "warm/hot: idle CPUs sleep at once (Quicker wake is off until it cools)" : "cooled: Quicker wake is on again")
+                    HengeLog.log("perf", spin == 0 ? "hot: idle CPUs sleep at once (Quicker wake is off until it cools)" : "Quicker wake set to \(spin) us")
                 }
                 Self.idleSpinSet = spin
             }

@@ -13,9 +13,9 @@ struct SettingsView: View {
     @AppStorage(ScrollSpeed.key) private var scrollSpeed = ScrollSpeed.standard
     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = true
-    @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
-    @AppStorage(EngineTuning.superblocksKey) private var superblocks = false
-    @AppStorage(EngineTuning.highPriorityKey) private var highPriority = false
+    @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = true
+    @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
+    @AppStorage(EngineTuning.highPriorityKey) private var highPriority = true
     @AppStorage(EngineTuning.balloonKey) private var memoryBalloon = false
     @AppStorage(MacPause.autoPauseKey) private var autoPause = true
     @AppStorage(MacPause.autoResumeKey) private var autoResume = true

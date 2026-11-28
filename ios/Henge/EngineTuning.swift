@@ -19,7 +19,7 @@ enum EngineTuning {
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
         // halves the CPU left for apps for animation few will notice.
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
-        "HV_WFI_SPIN": "50",   // microseconds an idle CPU watches for work before sleeping (1-cycle cntvct_el0)
+        "HV_WFI_SPIN": "150",  // microseconds an idle CPU watches for work via low-power WFE before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
         "HV_WRITE_CACHE": "1", // host disk write caching: avoids 2-3x F_NOCACHE penalty
         "HV_TLBT": "1",        // table-major TLB layout: 9-20% faster in benchmarks
@@ -38,9 +38,9 @@ enum EngineTuning {
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.object(forKey: superblocksKey) as? Bool == false { unsetenv("HV_SUPERBLOCKS") } else { env["HV_SUPERBLOCKS"] = "1" }
         if let spin = d.object(forKey: wfiSpinKey) as? Bool {
-            env["HV_WFI_SPIN"] = spin ? "50" : "0"
+            env["HV_WFI_SPIN"] = spin ? "150" : "0"
         } else {
-            env["HV_WFI_SPIN"] = "50"
+            env["HV_WFI_SPIN"] = "150"
         }
         // The Mac's CPU threads at the user-interactive class instead of user-initiated (host/vm.c hv_vm_cpu_qos).
         if d.object(forKey: highPriorityKey) as? Bool == false { unsetenv("HV_QOS") } else { env["HV_QOS"] = "ui" }
