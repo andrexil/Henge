@@ -64,5 +64,22 @@ sudo launchctl enable system/com.apple.tailspind 2>/dev/null
 sudo launchctl enable system/com.apple.analyticsd 2>/dev/null
 sudo launchctl enable system/com.apple.diagnosticd 2>/dev/null
 
+defaults delete NSGlobalDomain NSQuitAlwaysKeepsWindows 2>/dev/null
+defaults delete com.apple.loginwindow TALLogoutSavesState 2>/dev/null
+defaults delete com.apple.loginwindow LoginwindowLaunchesRelaunchApps 2>/dev/null
+defaults delete com.apple.dock show-recents 2>/dev/null
+
+defaults delete com.apple.WindowManager StandardHideWidgets 2>/dev/null
+defaults delete com.apple.WindowManager StageManagerHideWidgets 2>/dev/null
+defaults delete com.apple.WindowManager EnableStandardClickToShowDesktop 2>/dev/null
+launchctl enable "gui/$(id -u)/com.apple.chronod" 2>/dev/null
+
+launchctl enable "gui/$(id -u)/com.apple.ReportCrash" 2>/dev/null
+sudo launchctl enable system/com.apple.ReportCrash.Root 2>/dev/null
+launchctl enable "gui/$(id -u)/com.apple.gamed" 2>/dev/null
+launchctl enable "gui/$(id -u)/com.apple.UsageTrackingAgent" 2>/dev/null
+launchctl enable "gui/$(id -u)/com.apple.ScreenTimeAgent" 2>/dev/null
+launchctl enable "gui/$(id -u)/com.apple.parsecd" 2>/dev/null
+
 killall Dock Finder 2>/dev/null
 echo "Done. Log out and in again (or restart the Mac) for all of it to take effect."

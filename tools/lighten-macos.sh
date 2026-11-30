@@ -93,5 +93,32 @@ sudo launchctl disable system/com.apple.tailspind 2>/dev/null
 sudo launchctl disable system/com.apple.analyticsd 2>/dev/null
 sudo launchctl disable system/com.apple.diagnosticd 2>/dev/null
 
+echo "App launches: no window restore, no reopening apps at login, no Dock recents..."
+# An app that restores its last windows rebuilds and redraws all of them before it is usable: on an emulated
+# Mac that is often most of its launch. The same for login reopening every app that was open.
+defaults write NSGlobalDomain NSQuitAlwaysKeepsWindows -bool false
+defaults write com.apple.loginwindow TALLogoutSavesState -bool false
+defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
+defaults write com.apple.dock show-recents -bool false
+
+echo "Desktop widgets and their background refresh off..."
+# Widgets on the desktop are live views redrawn and refreshed in the background (chronod).
+defaults write com.apple.WindowManager StandardHideWidgets -bool true
+defaults write com.apple.WindowManager StageManagerHideWidgets -bool true
+defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false
+launchctl disable "gui/$(id -u)/com.apple.chronod" 2>/dev/null
+killall chronod 2>/dev/null
+
+echo "More background agents that compete with launching apps off..."
+# Crash reports are symbolicated in the background (heavy, and emulated apps crash more often than real ones);
+# Game Center, Screen Time usage tracking and Spotlight/Safari suggestions all wake at login and on app launch.
+launchctl disable "gui/$(id -u)/com.apple.ReportCrash" 2>/dev/null
+sudo launchctl disable system/com.apple.ReportCrash.Root 2>/dev/null
+launchctl disable "gui/$(id -u)/com.apple.gamed" 2>/dev/null
+launchctl disable "gui/$(id -u)/com.apple.UsageTrackingAgent" 2>/dev/null
+launchctl disable "gui/$(id -u)/com.apple.ScreenTimeAgent" 2>/dev/null
+launchctl disable "gui/$(id -u)/com.apple.parsecd" 2>/dev/null
+killall gamed UsageTrackingAgent ScreenTimeAgent parsecd 2>/dev/null
+
 killall Dock Finder 2>/dev/null
 echo "Done. Log out and in again (or restart the Mac) for all of it to take effect."
