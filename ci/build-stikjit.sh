@@ -15,7 +15,7 @@ cd "$STIKJIT_ROOT"
 xcodegen generate
 xcodebuild archive -project StikJIT.xcodeproj -scheme StikJIT -configuration Release \
     -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/StikJIT \
-    BUILD_LIBRARY_FOR_DISTRIBUTION=YES CODE_SIGNING_ALLOWED=NO -quiet \r
+    BUILD_LIBRARY_FOR_DISTRIBUTION=YES CODE_SIGNING_ALLOWED=NO -quiet \
     OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -alias-module-names-in-module-interface'
 xcodebuild -create-xcframework \
     -framework build/StikJIT.xcarchive/Products/Library/Frameworks/StikJIT.framework \
