@@ -17,6 +17,8 @@ final class MacSpeaker {
 
     private var observation: NSKeyValueObservation?
     private var interruption: NSObjectProtocol?
+    /// Coming back to the foreground, and iOS restarting its media services: the session is made active again.
+    private var revivers: [NSObjectProtocol] = []
     private var volumeView: MPVolumeView?
     /// The volume this side set last, and when: its change coming back is not the person's.
     private var setByMac: (level: Float, at: Date)?
@@ -36,22 +38,32 @@ final class MacSpeaker {
         guard !running else { return }
         running = true
         let session = AVAudioSession.sharedInstance()
-        try? session.setActive(true) // outputVolume changes are only seen while the session is active
-        observation = session.observe(\.outputVolume, options: [.old, .new]) { _, change in
-            guard let old = change.oldValue, let new = change.newValue else { return }
-            Task { @MainActor in MacSpeaker.shared.iPadVolumeChanged(from: old, to: new) }
-        }
+        activate("start") // outputVolume changes are only seen while the session is active
+        observeVolume()
         interruption = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: session,
                                                               queue: .main) { note in
             let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
-            if type == .ended { try? AVAudioSession.sharedInstance().setActive(true) }
+            if type == .ended { MainActor.assumeIsolated { MacSpeaker.shared.revive("an interruption ended") } }
         }
+        // iOS deactivates a session that isn't playing while the app is away; back in front, the volume buttons
+        // would change the iPad's volume without this side hearing of it. A media-services reset drops the session
+        // and the observation both.
+        let center = NotificationCenter.default
+        revivers = [
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { MacSpeaker.shared.revive("back in front") }
+            },
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { MacSpeaker.shared.revive("media services reset", observe: true) }
+            },
+        ]
         attachVolumeView()
         henge_vm_speaker_listen({ _, level, mute in
             DispatchQueue.main.async { MacSpeaker.shared.macVolumeChanged(level: level, mute: mute != 0) }
         }, nil)
         // The Mac takes the iPad's volume: a Mac going on from where it was suspended moves its slider to it.
         setByIPad = (session.outputVolume, Date())
+        lastSeen = session.outputVolume
         henge_vm_speaker_host_volume(Double(session.outputVolume))
         HengeLog.log("speaker", "the Mac's speaker follows the iPad's volume (now \(Int(session.outputVolume * 100))%)")
     }
@@ -68,10 +80,44 @@ final class MacSpeaker {
         observation = nil
         if let interruption { NotificationCenter.default.removeObserver(interruption) }
         interruption = nil
+        revivers.forEach { NotificationCenter.default.removeObserver($0) }
+        revivers = []
+        lastSeen = nil
         volumeView?.removeFromSuperview()
         volumeView = nil
         setByMac = nil
         setByIPad = nil
+    }
+
+    /// The iPad's volume as this side last saw it: a change made while the session wasn't listening is caught up.
+    private var lastSeen: Float?
+
+    private func activate(_ why: String) {
+        do { try AVAudioSession.sharedInstance().setActive(true) } catch {
+            HengeLog.log("speaker", "the audio session can't be made active (\(why)): \(error.localizedDescription); the volume buttons may not reach the Mac")
+        }
+    }
+
+    private func observeVolume() {
+        observation?.invalidate()
+        observation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.old, .new]) { _, change in
+            guard let old = change.oldValue, let new = change.newValue else { return }
+            Task { @MainActor in MacSpeaker.shared.iPadVolumeChanged(from: old, to: new) }
+        }
+    }
+
+    /// Listening again: the session active, the hidden slider in a window, and the Mac told of a volume that moved
+    /// while nobody was listening.
+    private func revive(_ why: String, observe: Bool = false) {
+        guard running else { return }
+        activate(why)
+        if observe { observeVolume() }
+        _ = slider // back in a window if the scene was rebuilt while away
+        let now = AVAudioSession.sharedInstance().outputVolume
+        if let seen = lastSeen, abs(now - seen) >= 0.005 {
+            HengeLog.log("speaker", "the iPad's volume moved to \(Int(now * 100))% while not heard (\(why)): the Mac follows")
+            iPadVolumeChanged(from: seen, to: now)
+        }
     }
 
     /// The system volume slider, out of sight. In a window, it also keeps iOS's own volume display away while the Mac
@@ -120,7 +166,9 @@ final class MacSpeaker {
 
     /// The iPad's volume changed.
     private func iPadVolumeChanged(from old: Float, to new: Float) {
-        guard running, old != new else { return }
+        guard running else { return }
+        lastSeen = new
+        guard old != new else { return }
         if let set = setByMac, Date().timeIntervalSince(set.at) < 1.5, abs(new - set.level) < 0.01 {
             setByMac = nil // the Mac's own change, coming back
             return

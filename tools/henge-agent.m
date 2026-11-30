@@ -17,6 +17,8 @@
 #import <Carbon/Carbon.h> // IsSecureEventInputEnabled
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #import <IOKit/hidsystem/IOHIDServiceClient.h>
 #import <AudioToolbox/AudioServices.h>
@@ -2952,10 +2954,69 @@ static void applyHostModelName(void) {
     }
 }
 
-// MARK: - Battery reporting (retired in helper 44)
-// The guest already has a real Apple virtual power source (devices/power_source.c,
-// AppleVirtualPlatformPowerSource), so macOS's native Control Center battery item works on its own.
-// Keep "battery" lines harmless no-ops so older hosts do not break.
+// MARK: - Battery for a Mac without Apple's virtual battery driver (helper 46)
+// macOS 14 and later carry AppleVirtualPlatformPowerSource, which turns Henge's virtual battery
+// (devices/power_source.c) into the Mac's own: Control Center's battery, Battery settings, warnings.
+// macOS 13 Ventura and earlier don't have that driver, so the Mac has no battery at all. Then, and only
+// then, the helper shows the iPad's battery in the menu bar itself. It asks macOS's power sources on
+// each "battery" line rather than going by the macOS version, so a Mac that has the driver never gets a
+// second icon, and the item goes away if macOS starts reporting a battery of its own.
+
+static NSStatusItem *batteryItem; // main thread
+
+static BOOL macReportsBattery(void) {
+    BOOL found = NO;
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    CFArrayRef list = info ? IOPSCopyPowerSourcesList(info) : NULL;
+    for (CFIndex i = 0; list && i < CFArrayGetCount(list) && !found; i++) {
+        CFDictionaryRef d = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(list, i));
+        CFStringRef type = d ? CFDictionaryGetValue(d, CFSTR(kIOPSTypeKey)) : NULL;
+        found = type && CFGetTypeID(type) == CFStringGetTypeID() && CFEqual(type, CFSTR(kIOPSInternalBatteryType));
+    }
+    if (list) CFRelease(list);
+    if (info) CFRelease(info);
+    return found;
+}
+
+static NSString *batterySymbol(int pct, BOOL charging) {
+    const char *level = pct >= 88 ? "100" : pct >= 63 ? "75" : pct >= 38 ? "50" : pct >= 13 ? "25" : "0";
+    return [NSString stringWithFormat:@"battery.%s%s", level, charging ? ".bolt" : ""];
+}
+
+static void showBattery(double pct, int ext, int chg, int fl) { // any thread
+    BOOL native = macReportsBattery();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (native) {
+            if (batteryItem) {
+                [NSStatusBar.systemStatusBar removeStatusItem:batteryItem];
+                batteryItem = nil;
+                note(@"battery: macOS shows its own now, so the helper's menu-bar battery is gone");
+            }
+            return;
+        }
+        int cap = (int)lround(fmin(fmax(pct, 0), 100));
+        if (!batteryItem) {
+            batteryItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+            batteryItem.autosaveName = @"HengeBattery";
+            note(@"battery: this macOS has no battery driver (macOS 13 or earlier), so the helper shows the iPad's battery in the menu bar");
+        }
+        NSString *state = fl ? @"Fully Charged" : chg ? @"Charging" : ext ? @"Not Charging" : @"On Battery";
+        NSStatusBarButton *button = batteryItem.button;
+        NSImage *img = [NSImage imageWithSystemSymbolName:batterySymbol(cap, chg != 0) accessibilityDescription:@"Battery"]
+                           ?: [NSImage imageWithSystemSymbolName:@"battery.100" accessibilityDescription:@"Battery"];
+        img.template = YES;
+        button.image = img;
+        button.imagePosition = img ? NSImageLeft : NSNoImage;
+        button.title = [NSString stringWithFormat:@"%d%%", cap];
+        button.toolTip = [NSString stringWithFormat:@"iPad battery: %d%%, %@", cap, state];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Battery"];
+        NSMenuItem *level = [menu addItemWithTitle:[NSString stringWithFormat:@"Battery: %d%%", cap] action:nil keyEquivalent:@""];
+        NSMenuItem *source = [menu addItemWithTitle:[NSString stringWithFormat:@"%@ (Power Source: %@)", state, ext ? @"Power Adapter" : @"Battery"]
+                                             action:nil keyEquivalent:@""];
+        level.enabled = source.enabled = NO;
+        batteryItem.menu = menu;
+    });
+}
 
 #ifndef NX_KEYTYPE_SOUND_UP
 #define NX_KEYTYPE_SOUND_UP 0
@@ -3336,9 +3397,7 @@ static void handleLine(const char *line) {
         }
     }
     else if (enqueueVolumeLevel(line)) {}
-    else if (sscanf(line, "battery %lf %d %d %d", &bpct, &bext, &bchg, &bfl) == 4) {
-        // Native AppleVirtualPlatformPowerSource handles battery; keep line harmless for older hosts.
-    }
+    else if (sscanf(line, "battery %lf %d %d %d", &bpct, &bext, &bchg, &bfl) == 4) showBattery(bpct, bext, bchg, bfl);
     else if (sscanf(line, "menuclose %u", &id) == 1) answerMenuClose(id);
     else if (sscanf(line, "menu %u", &id) == 1) answerMenu(id);
     else if (sscanf(line, "s %c %lf %lf %lf %lf", &phase, &x, &y, &dx, &dy) == 5) dispatch_async(scrollQueue, ^{ scrollLine(phase, x, y, dx, dy); });
