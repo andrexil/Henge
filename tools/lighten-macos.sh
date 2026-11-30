@@ -120,5 +120,17 @@ launchctl disable "gui/$(id -u)/com.apple.ScreenTimeAgent" 2>/dev/null
 launchctl disable "gui/$(id -u)/com.apple.parsecd" 2>/dev/null
 killall gamed UsageTrackingAgent ScreenTimeAgent parsecd 2>/dev/null
 
+echo "Siri, Tips, ads, Home, Wallet and Family agents off (memory for apps on a small Mac)..."
+# Each is a resident process macOS starts at login whether or not it is used; on a 4 GB Mac the memory they hold
+# is what apps would otherwise get before macOS starts compressing (slow under emulation).
+defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+defaults write com.apple.Siri StatusMenuVisible -bool false
+for a in com.apple.Siri.agent com.apple.assistantd com.apple.siriknowledged com.apple.tipsd \
+         com.apple.ap.promotedcontentd com.apple.ap.adprivacyd com.apple.homed com.apple.financed \
+         com.apple.familycircled; do
+    launchctl disable "gui/$(id -u)/$a" 2>/dev/null
+done
+killall Siri assistantd siriknowledged tipsd promotedcontentd adprivacyd homed financed familycircled 2>/dev/null
+
 killall Dock Finder 2>/dev/null
 echo "Done. Log out and in again (or restart the Mac) for all of it to take effect."

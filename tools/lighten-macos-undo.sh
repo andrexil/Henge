@@ -81,5 +81,13 @@ launchctl enable "gui/$(id -u)/com.apple.UsageTrackingAgent" 2>/dev/null
 launchctl enable "gui/$(id -u)/com.apple.ScreenTimeAgent" 2>/dev/null
 launchctl enable "gui/$(id -u)/com.apple.parsecd" 2>/dev/null
 
+defaults delete com.apple.assistant.support "Assistant Enabled" 2>/dev/null
+defaults delete com.apple.Siri StatusMenuVisible 2>/dev/null
+for a in com.apple.Siri.agent com.apple.assistantd com.apple.siriknowledged com.apple.tipsd \
+         com.apple.ap.promotedcontentd com.apple.ap.adprivacyd com.apple.homed com.apple.financed \
+         com.apple.familycircled; do
+    launchctl enable "gui/$(id -u)/$a" 2>/dev/null
+done
+
 killall Dock Finder 2>/dev/null
 echo "Done. Log out and in again (or restart the Mac) for all of it to take effect."
