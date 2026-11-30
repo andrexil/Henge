@@ -3289,6 +3289,47 @@ static void test_surface_standin_view_and_writeback(void) {
     [sq.lastCB finish:YES];
     settle();
 
+    /* Nothing flagged (flags = 0): macOS draws icons into surfaces with the CPU without flag 1, so a stand-in the
+       GPU hasn't drawn newer is refreshed from the surface's pages, once an exec however many views name it. */
+    standin->host_valid = YES;
+    standin->guest_stale = NO;
+    surface->guest_stale = NO;
+    uint32_t exec_cpu[7] = {1, 2, 0, 13, 0, 14, 0};
+    [r exec:exec_cpu length:sizeof exec_cpu channel:1 stamp:905];
+    CHECK(sq.lastCB && sq.lastCB.blit && sq.lastCB.blit.uploadCalls == 1 && sq.lastCB.blit.copyCalls == 0 &&
+          sq.lastCB.blit.srcOff == 16 && sq.lastCB.blit.srcRow == 80 && standin->host_valid,
+          "exec flags=0 refreshes an unflagged stand-in from the surface once (uploads=%lu)",
+          (unsigned long)(sq.lastCB && sq.lastCB.blit ? sq.lastCB.blit.uploadCalls : 0));
+    [sq.lastCB finish:YES];
+    settle();
+
+    /* The GPU drew it newer (guest_stale): the guest's older pages never overwrite that */
+    standin->guest_stale = YES;
+    uint32_t exec_gpu[5] = {1, 1, 0, 14, 0};
+    [r exec:exec_gpu length:sizeof exec_gpu channel:1 stamp:906];
+    CHECK(sq.lastCB && (!sq.lastCB.blit || sq.lastCB.blit.uploadCalls == 0),
+          "exec flags=0 leaves a GPU-written stand-in alone");
+    [sq.lastCB finish:YES];
+    settle();
+
+    /* Its surface drawn newer by the GPU through another texture: not refreshed from the older pages either */
+    standin->guest_stale = NO;
+    surface->guest_stale = YES;
+    [r exec:exec_gpu length:sizeof exec_gpu channel:1 stamp:907];
+    CHECK(sq.lastCB && (!sq.lastCB.blit || sq.lastCB.blit.uploadCalls == 0),
+          "exec flags=0 leaves a stand-in alone while its surface is GPU-written");
+    [sq.lastCB finish:YES];
+    settle();
+    surface->guest_stale = NO;
+
+    /* Too big to refresh at every exec (STANDIN_REFRESH_MAX): left to the flagged upload */
+    NSUInteger saved_h = tex.height;
+    tex.height = (NSUInteger)(STANDIN_REFRESH_MAX / 80) + 2;
+    CHECK(!standin_refreshable(standin), "a stand-in over %llu bytes is not refreshed at every exec",
+          (unsigned long long)STANDIN_REFRESH_MAX);
+    tex.height = saved_h;
+    CHECK(standin_refreshable(standin), "a small stand-in with a blittable layout is refreshable");
+
     sibling->host_valid = YES;
     uint32_t inv_cmd[4] = {1, 1, 14, 0x00000001u}; /* host_invalid=1 at byte 4 */
     [r invalidate:inv_cmd length:sizeof inv_cmd];

@@ -207,6 +207,7 @@ typedef struct {
     uint32_t copied_n;
     uint64_t copied_sync_tick;
     uint64_t standin_dl_tick;
+    uint64_t standin_ul_tick; /* the exec that last uploaded this stand-in from its surface (once an exec) */
     BOOL standin_dl_ok;
     uint32_t retries; /* a mapped texture made before its surface was described: tried again on later uses */
     uint8_t described[0x30]; /* a surface: the older driver's compact description it was made from */
@@ -2296,6 +2297,26 @@ static void upload_surface_standin_blit(HvObject *o, id<MTLCommandBuffer> cb, id
     } else {
         upload_surface_standin(o);
     }
+}
+
+/* A stand-in is a copy of its surface's pixels, where a real IOSurface is the pixels themselves. macOS draws into
+   surfaces with the CPU (icons, CoreAnimation's image atlases filled in a piece at a time) without saying so in the
+   exec's flags (flag 1): on a Mac it needn't, the GPU reads the same memory. A stand-in uploaded before such a draw
+   kept the old pixels, often none (icons drawn blank). So a stand-in the GPU has not drawn newer is refreshed from
+   the surface's pages at each exec that uses it, as copied surface pages are (sync_copied_surface): on the GPU, a
+   blit from the surface's buffer, ordered after any earlier download on the same queue. Only small ones (icons,
+   atlases): a large one keeps the flagged upload alone, a refresh at every exec costing more than it is likely to
+   fix; and only where the blit can do it, never a CPU copy into a texture the GPU may be reading. */
+#define STANDIN_REFRESH_MAX ((uint64_t)4 << 20)
+static BOOL standin_refreshable(HvObject *o) {
+    HvObject *surface = o ? o->surface : nil;
+    id<MTLTexture> tex = o ? o->object : nil;
+    id<MTLBuffer> buf = surface ? surface->object : nil;
+    if (!surface || surface->gone || !buf || !tex || tex.textureType != MTLTextureType2D || tex.isFramebufferOnly) return NO;
+    NSUInteger bpp = pixel_bytes(tex.pixelFormat);
+    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
+    return bpp && needed && needed <= STANDIN_REFRESH_MAX && surface->row >= tex.width * bpp && surface->row % bpp == 0 &&
+           surface->first % bpp == 0 && surface->first <= buf.length && needed <= buf.length - surface->first;
 }
 
 /* Copy GPU-written surface stand-in pixels back into the surface's guest-backed buffer. */
@@ -4577,9 +4598,16 @@ static void invalidate_over_standins(HvObject *s, HvObject *const *wst_buf, uint
             sync_copied_surface(o->surface);
         }
         HvObject *standin = surface_standin_root(o);
-        if (standin && !standin->host_valid && !standin->guest_stale && standin->surface && !standin->surface->gone && standin->surface->mapped) {
-            upload_surface_standin_blit(standin, cb, &blit);
-            standin->host_valid = YES;
+        if (standin && !standin->guest_stale && standin->surface && !standin->surface->gone && standin->surface->mapped) {
+            if (!standin->host_valid) {
+                upload_surface_standin_blit(standin, cb, &blit);
+                standin->host_valid = YES;
+                standin->standin_ul_tick = sync_tick;
+            } else if (standin->standin_ul_tick != sync_tick && !standin->surface->guest_stale && standin_refreshable(standin)) {
+                /* unflagged CPU drawing (standin_refreshable): what the guest's pages hold now */
+                standin->standin_ul_tick = sync_tick;
+                upload_surface_standin_blit(standin, cb, &blit);
+            }
         }
         if (o->guest_backed && !o->host_valid) {
             if (!o->guest_stale) [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
