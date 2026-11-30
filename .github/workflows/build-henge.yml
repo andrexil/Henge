@@ -6,7 +6,16 @@
 name: Build Henge IPA
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Build only Henge.ipa (skip the engine tests, so the build doesn't wait for them)"
+        type: boolean
+        default: false
+      runner:
+        description: "GitHub machine to build on (xcode-27, or macos-26 when xcode-27 machines are scarce)"
+        type: string
+        default: xcode-27
 
 permissions:
   contents: read
@@ -14,7 +23,8 @@ permissions:
 jobs:
   mac-tests:
     name: Engine tests (Mac)
-    runs-on: xcode-27
+    if: ${{ !inputs.skip_tests }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +47,7 @@ jobs:
 
   ipa:
     name: Henge.ipa
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
