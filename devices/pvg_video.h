@@ -57,6 +57,20 @@ static inline int hv_pvg_video_view_plane(const HvVideoPlane *planes, uint32_t c
     return (int)plane;
 }
 
+/* A view that reads a plane's bytes in other-sized elements: macOS 13 decodes an app's icon to a 4:2:0 surface ('420f')
+   and its shader reads the 1-byte luma plane as RGBA8, a quarter as wide (the 2-byte chroma one as half as wide). Its
+   rows fit the plane's in bytes, not in elements, so newTextureWithDescriptor:iosurface:plane: is no way to make it:
+   the caller lays a linear texture over the plane's memory instead. The plane if the view's rows fit, -1 if no such
+   plane, -2 if not. */
+static inline int hv_pvg_video_view_bytes(const HvVideoPlane *planes, uint32_t count, uint32_t plane, uint64_t w, uint64_t h,
+                                          uint32_t format) {
+    if (plane >= count) return -1;
+    uint32_t bpe = hv_pvg_linear_bpp(format);
+    const HvVideoPlane *p = &planes[plane];
+    if (!bpe || !p->bpe || !w || !h || h > p->rows || w > (p->width * p->bpe) / bpe) return -2;
+    return (int)plane;
+}
+
 /* Tests only: runs between a changed row's read from the guest and its write into dst (test_pvg_video's guest writing
    that row meanwhile, as its CPU may at any time) */
 #ifndef HV_PVG_VIDEO_BETWEEN

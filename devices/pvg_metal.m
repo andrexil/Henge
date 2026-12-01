@@ -142,6 +142,7 @@ typedef struct {
     _Atomic int backs_due;
     os_unfair_lock video_lock, reader_lock;
     uint64_t held; /* its IOSurface's and shadow's bytes (HvReplay's planar_kept) */
+    id<MTLBuffer> bytes; /* its IOSurface's memory as a buffer, for views in other-sized elements (hv_pvg_video_view_bytes) */
 }
 @end
 @implementation HvVideo
@@ -2101,6 +2102,36 @@ static void back_once(NSMutableArray<HvObject *> *writeback, HvObject *s) {
     [writeback addObject:s];
 }
 
+/* A texture over a video surface's plane read in other-sized elements (hv_pvg_video_view_bytes): a linear texture on
+   the IOSurface's own memory, at that plane, with its rows, so it sees what sync_iosurface copies in as views made with
+   newTextureWithDescriptor:iosurface:plane: do. nil if Metal can't lay one there. */
+- (id<MTLTexture>)repacked:(MTLTextureDescriptor *)t video:(HvVideo *)v plane:(uint32_t)plane {
+    IOSurfaceRef s = v->iosurface;
+    if (!s || plane >= IOSurfaceGetPlaneCount(s)) return nil;
+    if (!v->bytes) {
+        void *base = IOSurfaceGetBaseAddress(s);
+        size_t size = IOSurfaceGetAllocSize(s);
+        if (!base || !size || (uintptr_t)base % vm_page_size || size % vm_page_size) return nil;
+        CFRetain(s); /* the buffer outlives HvVideo's own hold if a texture over it does */
+        v->bytes = [device newBufferWithBytesNoCopy:base length:size options:MTLResourceStorageModeShared
+                                        deallocator:^(void *at, NSUInteger n) { (void)at, (void)n; CFRelease(s); }];
+        if (!v->bytes) { CFRelease(s); return nil; }
+    }
+    uint64_t offset = (uint64_t)((uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, plane) - (uint8_t *)IOSurfaceGetBaseAddress(s));
+    uint64_t row = IOSurfaceGetBytesPerRowOfPlane(s, plane);
+    t.storageMode = MTLStorageModeShared;
+    t.allowGPUOptimizedContents = NO;
+    if ([self refuse:t what:@"video plane read in other elements" buffer:v->bytes.length offset:offset row:row] ||
+        !linear_texture_fits(device, t, offset, row, v->bytes.length))
+        return nil;
+    id<MTLTexture> made = [v->bytes newTextureWithDescriptor:t offset:offset bytesPerRow:row];
+    if (!made && (t.usage & ~MTLTextureUsageShaderRead)) {
+        t.usage = MTLTextureUsageShaderRead;
+        made = [v->bytes newTextureWithDescriptor:t offset:offset bytesPerRow:row];
+    }
+    return made;
+}
+
 /* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes). */
 - (HvObject *)newSurface:(uint64_t)mapping {
     if (mapping < HV_PVG_MAPPING_IDS && (unmapped[mapping / 8] >> (mapping % 8) & 1)) return nil;
@@ -2409,7 +2440,16 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         uint32_t named = hv_pvg_video_record_plane(h.tag, h.d);
         int plane = hv_pvg_video_view_plane(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat);
         BOOL whole = plane == 0 && !hv_pvg_linear_bpp((uint32_t)t.pixelFormat); /* a YCbCr format: the whole surface */
-        if (plane < 0) {
+        if (plane == -2 && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && t.sampleCount == 1 &&
+                 hv_pvg_video_view_bytes(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat) >= 0) {
+            o->object = [self repacked:t video:v plane:named];
+            static int told;
+            if (told++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: surface %llu: format %lu %lux%lu over plane %u's bytes (%s)\n", h.mapping,
+                        (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named,
+                        o->object ? "a linear texture on its IOSurface" : "not possible: left empty");
+        }
+        else if (plane < 0) {
             const HvVideoPlane *np = named < v->plane_count ? &v->plane[named] : NULL;
             [self complain:[NSString stringWithFormat:@"surface %llu: format %lu %lux%lu on plane %u of %u: %s (plane %llux%llu, %u bytes each, row %llu, at %llu)",
                             h.mapping, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named, v->plane_count,
