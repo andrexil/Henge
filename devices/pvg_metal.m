@@ -3631,8 +3631,10 @@ static void set_attachment(MTLRenderPassAttachmentDescriptor *d, const HvPassAtt
         uint64_t grid[3] = {a.width, a.height, a.depth}, group[3] = {b.width, b.height, b.depth};
         const char *bad = hv_pvg_grid_problem(tag == 202, grid, group, cur_compute.maxTotalThreadsPerThreadgroup);
         if (bad) {
-            [self complain:[NSString stringWithFormat:@"dispatch of %lux%lux%lu groups of %lux%lux%lu: %s", (unsigned long)a.width, (unsigned long)a.height,
-                            (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth, bad]];
+            [self complain:[NSString stringWithFormat:@"dispatch of %lux%lux%lu groups of %lux%lux%lu: %s (tag %u; its pipeline: at most %lu threads a group, %lu wide, %lu bytes of its own)",
+                            (unsigned long)a.width, (unsigned long)a.height, (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height,
+                            (unsigned long)b.depth, bad, tag, (unsigned long)cur_compute.maxTotalThreadsPerThreadgroup,
+                            (unsigned long)cur_compute.threadExecutionWidth, (unsigned long)cur_compute.staticThreadgroupMemoryLength]];
             break;
         }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
@@ -3876,6 +3878,15 @@ static uint32_t info_kinds(uint32_t tag) {
         uint64_t v[3] = {p.maxTotalThreadsPerThreadgroup, p.threadExecutionWidth, p.staticThreadgroupMemoryLength};
         memcpy(out, v, 24);
         out[24] = p.supportIndirectCommandBuffers;
+        static int told; /* macOS 13 sizes some compute groups 32x0: what it was told, and how it asked */
+        if (told++ < 12) {
+            char hex[100];
+            uint32_t n = r.size < 48 ? r.size : 48;
+            for (uint32_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", r.p[i]);
+            hex[2 * n] = 0;
+            fprintf(stderr, "hengevm: pvg-metal: compute pipeline %u: told at most %llu threads a group, %llu wide, %llu bytes of its own (question %u bytes: %s)\n",
+                    ref, v[0], v[1], v[2], r.size, hex);
+        }
         break;
     }
     case 463: { /* heap: where the whole of it is */
