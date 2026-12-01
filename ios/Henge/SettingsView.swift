@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(LaunchRequests.openIntoMacKey) private var openIntoMac = false
     @State private var jitReady = JITBootstrap.ready
     @State private var freezes = FreezeLog.count()
+    @ObservedObject private var gpuTrace = GPUTrace.shared
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(ScrollSpeed.key) private var scrollSpeed = ScrollSpeed.standard
     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
@@ -179,6 +180,10 @@ struct SettingsView: View {
                 Button { ShareSheet.present(HengeLog.logFileURL) } label: {
                     Label("Share henge.log", systemImage: "square.and.arrow.up")
                 }
+                Button { gpuTrace.record() } label: {
+                    Label(gpuTrace.status ?? "Record GPU Trace", systemImage: "record.circle")
+                }
+                .disabled(gpuTrace.status != nil)
                 if freezes > 0 {
                     Button { ShareSheet.present(FreezeLog.url) } label: {
                         Label("Share Freeze Log (\(freezes))", systemImage: "square.and.arrow.up")
@@ -187,7 +192,7 @@ struct SettingsView: View {
             } header: {
                 Text("Log")
             } footer: {
-                Text("While a Mac runs, Henge notes each moment its screen stalls and what it was doing then. The freeze log is in Files › Henge too.")
+                Text("While a Mac runs, Henge notes each moment its screen stalls and what it was doing then. The freeze log is in Files › Henge too. Record GPU Trace waits \(GPUTrace.delay) seconds, so you can go back to the Mac and show what's drawn wrong, then writes the Mac's GPU commands into henge.log for \(GPUTrace.length) seconds.")
             }
             .listRowBackground(Desk.card)
         }
@@ -289,5 +294,37 @@ enum ShareSheet {
             popover.permittedArrowDirections = []
         }
         top.present(sheet, animated: true)
+    }
+}
+
+/// The GPU command trace (Documents/trace-on, looked for once a second by the engine): on for a few seconds, after a
+/// wait long enough to go back to the Mac and bring up what draws wrong.
+@MainActor final class GPUTrace: ObservableObject {
+    static let shared = GPUTrace()
+    static let delay = 10, length = 5
+    /// What the button says while a trace waits or runs; nil when it can be started
+    @Published private(set) var status: String?
+    private var file: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("trace-on") }
+
+    func record() {
+        guard status == nil else { return }
+        Task { @MainActor in
+            for left in stride(from: Self.delay, to: 0, by: -1) {
+                status = "Trace starts in \(left) s: go to the Mac"
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            try? FileManager.default.removeItem(at: file)
+            FileManager.default.createFile(atPath: file.path, contents: Data())
+            HengeLog.log("trace", "GPU trace on for \(Self.length) s")
+            for left in stride(from: Self.length, to: 0, by: -1) {
+                status = "Tracing… \(left) s"
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            try? FileManager.default.removeItem(at: file)
+            HengeLog.log("trace", "GPU trace off")
+            status = "Trace done: share henge.log"
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            status = nil
+        }
     }
 }
