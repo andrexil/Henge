@@ -4395,7 +4395,18 @@ static void noCapsLockDelay(void) {
         if (IOHIDServiceClientSetProperty((IOHIDServiceClientRef)CFArrayGetValueAtIndex(list, i), key, (__bridge CFTypeRef)@0)) services++;
     if (list) CFRelease(list);
     CFRelease(client);
-    note([NSString stringWithFormat:@"system: Caps Lock delay off (system %s, %d services)", all ? "yes" : "no", services]);
+    // hidutil holds the entitlement a plain HID client lacks (macOS 13 took neither from this one): the same, through it.
+    int status = -1;
+    pid_t pid = 0;
+    char *argv[] = {"/usr/bin/hidutil", "property", "--set", "{\"CapsLockDelayOverride\":0}", NULL};
+    posix_spawn_file_actions_t quiet;
+    posix_spawn_file_actions_init(&quiet);
+    posix_spawn_file_actions_addopen(&quiet, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&quiet, 2, "/dev/null", O_WRONLY, 0);
+    if (posix_spawn(&pid, argv[0], &quiet, NULL, argv, NULL) == 0) waitpid(pid, &status, 0);
+    posix_spawn_file_actions_destroy(&quiet);
+    note([NSString stringWithFormat:@"system: Caps Lock delay off (system %s, %d services, hidutil %s)", all ? "yes" : "no", services,
+                                    status == 0 ? "yes" : "no"]);
 }
 
 static void applySystemLightweightFlags(void) {

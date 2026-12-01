@@ -1024,6 +1024,15 @@ static BOOL is_srgb_format(uint32_t f) {
     return f == 11 || f == 31 || f == 71 || f == 81 || f == 553 || f == 555;
 }
 
+/* Apple's GPUs write 8-bit sRGB textures from shaders (encoding as they write); Metal refuses ShaderWrite on sRGB only
+   where the GPU can't (its validation layer stops the app). macOS 13 renders app icons with compute kernels into
+   RGBA8/BGRA8 sRGB surfaces: with the write dropped, those icons stayed blank. */
+static BOOL srgb_writable(id<MTLDevice> device, uint32_t f) {
+    if (f != MTLPixelFormatRGBA8Unorm_sRGB && f != MTLPixelFormatBGRA8Unorm_sRGB) return NO;
+    if (getenv("HV_PVG_NO_SRGB_WRITE")) return NO;
+    return [device respondsToSelector:@selector(supportsFamily:)] && [device supportsFamily:MTLGPUFamilyApple7];
+}
+
 - (BOOL)refuse:(MTLTextureDescriptor *)t what:(NSString *)what buffer:(uint64_t)len offset:(uint64_t)offset row:(uint64_t)row {
     if (len) t.allowGPUOptimizedContents = NO;
     uint64_t extra = (uint64_t)t.usage & ~(uint64_t)HV_PVG_USAGE_OK;
@@ -1031,7 +1040,7 @@ static BOOL is_srgb_format(uint32_t f) {
         [self complain:[NSString stringWithFormat:@"%@: usage bits %llx dropped", what, extra]];
         t.usage = (MTLTextureUsage)((uint64_t)t.usage & HV_PVG_USAGE_OK);
     }
-    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat)) {
+    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat) && !srgb_writable(device, (uint32_t)t.pixelFormat)) {
         [self complain:[NSString stringWithFormat:@"%@: ShaderWrite dropped on sRGB format %lu", what, (unsigned long)t.pixelFormat]];
         t.usage &= ~MTLTextureUsageShaderWrite;
     }
@@ -2430,7 +2439,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
     t.allowGPUOptimizedContents = NO;
     set_framebuffer_only(t, NO);
     t.usage |= MTLTextureUsageShaderRead;
-    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat)) {
+    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat) && !srgb_writable(device, (uint32_t)t.pixelFormat)) {
         [self complain:[NSString stringWithFormat:@"surface %llu: ShaderWrite dropped on sRGB format %lu", h.mapping, (unsigned long)t.pixelFormat]];
         t.usage &= ~MTLTextureUsageShaderWrite;
     }

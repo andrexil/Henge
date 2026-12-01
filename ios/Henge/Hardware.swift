@@ -124,31 +124,35 @@ enum HardwareKeys {
     static func releaseAll() {
         for usage in held { henge_vm_key_hid(usage, 0) }
         held.removeAll()
-        if capsDown != nil { capsDown = nil; henge_vm_key_hid(capsLock, 0) }
     }
 
     private static let capsLock: UInt8 = 0x39
-    /// When Caps Lock went down on the Mac, while it is.
-    private static var capsDown: CFTimeInterval?
+    /// Caps Lock presses on the iPad not yet played on the Mac, and whether one is being played.
+    private static var capsPending = 0
+    private static var capsPlaying = false
     /// Caps Lock toggles on the iPad at once, however short the press, and iPadOS often hands its press and release
-    /// over together. macOS takes a Caps Lock press only if it lasts, and both arriving in one moment was missed: the
-    /// Mac's Caps Lock was then the opposite of the iPad's from there on. Its release goes to the Mac no sooner than
-    /// 0.12 s after its press (the helper also turns macOS's Caps Lock delay off).
+    /// over together. macOS takes a Caps Lock press only if it lasts, and one arriving with its release was missed:
+    /// the Mac's Caps Lock was then the opposite of the iPad's. Each press on the iPad is one press on the Mac, held
+    /// 0.12 s and followed by 0.06 s up, one after another: quick presses queue, none is lost or merged (the helper
+    /// also turns macOS's Caps Lock delay off). The iPad's own release is not needed.
     private static func capsLockPress(down: Bool) {
-        if down {
-            guard capsDown == nil else { return }
-            capsDown = CACurrentMediaTime()
-            henge_vm_key_hid(capsLock, 1)
-            return
-        }
-        guard let at = capsDown else { return }
-        let wait = 0.12 - (CACurrentMediaTime() - at)
-        let release = {
-            guard capsDown == at else { return }
-            capsDown = nil
+        guard down else { return }
+        capsPending += 1
+        playCapsLock()
+    }
+
+    private static func playCapsLock() {
+        guard !capsPlaying, capsPending > 0 else { return }
+        capsPending -= 1
+        capsPlaying = true
+        henge_vm_key_hid(capsLock, 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             henge_vm_key_hid(capsLock, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                capsPlaying = false
+                playCapsLock()
+            }
         }
-        if wait > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: release) } else { release() }
     }
 }
 
