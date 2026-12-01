@@ -134,6 +134,9 @@ final class KeyboardOwner: ObservableObject {
     func loginWindow(_ on: Bool) {
         refresh()
         apply(intent.loginWindow(on))
+        // No helper says what has the focus there, but the login window's field is its password: without this the
+        // on-screen keyboard capitalised its first letter and autocorrected it, and the password came out wrong.
+        if on { catcher?.setSecure(true) } else if focus == -1 { catcher?.setSecure(false) }
     }
 
     /// The login window is told by Henge Tools' system part, not guessed (SessionView's loginCertain). Guessed (the
@@ -321,7 +324,8 @@ final class KeyboardOwner: ObservableObject {
     /// The keyboard suits the field (a password's, code's, an address bar's) as the focus moves to it, not a moment
     /// later; not while iOS is composing a word, which a new keyboard would lose (it waits for the word).
     private func applyTraits() {
-        guard let catcher, focus != -1 else { return }
+        guard let catcher else { return }
+        guard focus != -1 else { if intent.atLogin { catcher.setSecure(true) }; return } /* the login window's password */
         catcher.setSecure(focus == 2)
         catcher.typer.setField(KeyboardCatcher.CatcherView.Field(rawValue: last.kind) ?? .prose)
     }
