@@ -2119,6 +2119,16 @@ static void back_once(NSMutableArray<HvObject *> *writeback, HvObject *s) {
     uint32_t compact_planes = 1;
     if (compact) memcpy(&compact_planes, desc + 0x24, 4);
     uint8_t planes = compact ? (uint8_t)MIN(MAX(compact_planes, 1u), 4u) : desc[0x3e];
+    if (compact && planes > 1) {
+        /* The older driver's multi-plane description, as written: macOS 13 shows some icons blank where its views of
+           these don't fit the planes read from it, and its layout may not be macOS 14's. A few, for the log. */
+        static int dumped;
+        if (dumped++ < 12) {
+            char hex[0xc0 * 2 + 0xc0 / 16 + 1], *at = hex;
+            for (int i = 0; i < 0xc0; i++) at += snprintf(at, (size_t)(hex + sizeof hex - at), "%s%02x", i && !(i % 16) ? " " : "", desc[i]);
+            fprintf(stderr, "hengevm: pvg-metal: surface %llu: %u planes, compact description %s\n", mapping, planes, hex);
+        }
+    }
     memcpy(&list, desc, 4), memcpy(&alloc, desc + 0x18, 8), memcpy(&row, desc + 0x30, 8), memcpy(&first, desc + 0x60, 4);
     if (compact) {
         uint32_t a32, r32;
@@ -2399,9 +2409,13 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         uint32_t named = hv_pvg_video_record_plane(h.tag, h.d);
         int plane = hv_pvg_video_view_plane(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat);
         BOOL whole = plane == 0 && !hv_pvg_linear_bpp((uint32_t)t.pixelFormat); /* a YCbCr format: the whole surface */
-        if (plane < 0)
-            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu %lux%lu on plane %u of %u: %s", h.mapping, (unsigned long)t.pixelFormat,
-                            (unsigned long)t.width, (unsigned long)t.height, named, v->plane_count, plane == -1 ? "no such plane" : "doesn't fit it"]];
+        if (plane < 0) {
+            const HvVideoPlane *np = named < v->plane_count ? &v->plane[named] : NULL;
+            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu %lux%lu on plane %u of %u: %s (plane %llux%llu, %u bytes each, row %llu, at %llu)",
+                            h.mapping, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named, v->plane_count,
+                            plane == -1 ? "no such plane" : "doesn't fit it", np ? np->width : 0, np ? np->rows : 0, np ? np->bpe : 0,
+                            np ? np->row : 0, np ? np->offset : 0]];
+        }
         else if (t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 || t.sampleCount != 1 ||
                  (whole && (t.width > IOSurfaceGetWidth(v->iosurface) || t.height > IOSurfaceGetHeight(v->iosurface))))
             [self complain:[NSString stringWithFormat:@"surface %llu: a %lux%lu type %lu texture over its planes", h.mapping, (unsigned long)t.width,
