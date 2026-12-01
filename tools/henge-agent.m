@@ -2819,9 +2819,11 @@ static void applyLightweightUIFlags(void) {
         CFPreferencesSetAppValue(CFSTR("PMPrintingExpandedStateForPrint2"), kCFBooleanTrue, kCFPreferencesAnyApplication);
         CFPreferencesSetAppValue(CFSTR("CGDisableCursorLocationMagnification"), kCFBooleanTrue, kCFPreferencesAnyApplication);
 
-        // Keyboard responsiveness & input latency: fast repeat rate, zero delay, disable synchronous autocorrect/substitutions
-        CFPreferencesSetAppValue(CFSTR("KeyRepeat"), (__bridge CFPropertyListRef)@1, kCFPreferencesAnyApplication);
-        CFPreferencesSetAppValue(CFSTR("InitialKeyRepeat"), (__bridge CFPropertyListRef)@10, kCFPreferencesAnyApplication);
+        // Keyboard: a quick repeat once it starts, but not too soon. A key's release can reach macOS a few hundred ms
+        // after its press on an emulated Mac (the guest busy, or the iPad's events late), and a repeat that starts
+        // at 150 ms (10) typed a tapped key two or three times. 450 ms (30); macOS's own is 375 ms (25).
+        CFPreferencesSetAppValue(CFSTR("KeyRepeat"), (__bridge CFPropertyListRef)@2, kCFPreferencesAnyApplication);
+        CFPreferencesSetAppValue(CFSTR("InitialKeyRepeat"), (__bridge CFPropertyListRef)@30, kCFPreferencesAnyApplication);
         CFPreferencesSetAppValue(CFSTR("ApplePressAndHoldEnabled"), kCFBooleanFalse, kCFPreferencesAnyApplication);
         CFPreferencesSetAppValue(CFSTR("NSAutomaticSpellingCorrectionEnabled"), kCFBooleanFalse, kCFPreferencesAnyApplication);
         CFPreferencesSetAppValue(CFSTR("NSAutomaticCapitalizationEnabled"), kCFBooleanFalse, kCFPreferencesAnyApplication);
@@ -4373,6 +4375,29 @@ static void systemLinkedMark(void) {
     close(fd);
 }
 
+// macOS ignores a Caps Lock press shorter than its Caps Lock delay, so a stray touch doesn't turn it on. The iPad's
+// keyboard has toggled already, and its press reaches the Mac short, or with its release in the same moment: the Mac
+// missed it, and from then on its Caps Lock was the opposite of the iPad's. The iPad decides; the Mac follows each press.
+static void noCapsLockDelay(void) {
+    typedef IOHIDEventSystemClientRef (*CreateWithType)(CFAllocatorRef, int, CFDictionaryRef);
+    CreateWithType create = (CreateWithType)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreateWithType");
+    IOHIDEventSystemClientRef client = create ? create(kCFAllocatorDefault, 0, NULL) : NULL; // 0: admin
+    if (!client) client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault);
+    if (!client) {
+        note(@"system: Caps Lock: no HID client, its delay stays");
+        return;
+    }
+    CFStringRef key = CFSTR("CapsLockDelayOverride");
+    BOOL all = IOHIDEventSystemClientSetProperty(client, key, (__bridge CFTypeRef)@0);
+    int services = 0;
+    CFArrayRef list = IOHIDEventSystemClientCopyServices(client);
+    for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++)
+        if (IOHIDServiceClientSetProperty((IOHIDServiceClientRef)CFArrayGetValueAtIndex(list, i), key, (__bridge CFTypeRef)@0)) services++;
+    if (list) CFRelease(list);
+    CFRelease(client);
+    note([NSString stringWithFormat:@"system: Caps Lock delay off (system %s, %d services)", all ? "yes" : "no", services]);
+}
+
 static void applySystemLightweightFlags(void) {
     @autoreleasepool {
         CFStringRef ua = CFSTR("com.apple.universalaccess");
@@ -4385,6 +4410,7 @@ static void applySystemLightweightFlags(void) {
         CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
 
         note(@"system: applied system-wide accessibility lightweight flags");
+        noCapsLockDelay();
     }
 }
 

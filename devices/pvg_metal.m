@@ -209,6 +209,8 @@ typedef struct {
     uint64_t copied_sync_tick;
     uint64_t standin_dl_tick;
     uint64_t standin_ul_tick; /* the exec that last uploaded this stand-in from its surface (once an exec) */
+    BOOL standin_at; /* a stand-in of a video plane: its pixels at standin_first, rows standin_row apart (standin_first()) */
+    uint64_t standin_first, standin_row;
     BOOL standin_dl_ok;
     uint32_t retries; /* a mapped texture made before its surface was described: tried again on later uses */
     uint8_t described[0x30]; /* a surface: the older driver's compact description it was made from */
@@ -2297,18 +2299,25 @@ static HvObject *surface_standin_root(HvObject *o) {
     return nil;
 }
 
+/* Where a stand-in's pixels are in its surface's guest buffer: the surface's first byte and rows, or, for a view of one
+   plane of a video surface read in other-sized elements (hv_pvg_video_view_bytes) that Metal can't lay a linear
+   texture over, that plane's. */
+static uint64_t standin_first(HvObject *o) { return o->standin_at ? o->standin_first : o->surface ? o->surface->first : 0; }
+static uint64_t standin_row(HvObject *o) { return o->standin_at ? o->standin_row : o->surface ? o->surface->row : 0; }
+
 /* Upload guest surface bytes into a non-linear surface stand-in texture (MTLStorageModeShared). */
 static void upload_surface_standin(HvObject *o) {
     HvObject *surface = o ? o->surface : nil;
+    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     if (!surface || !surface->mapped || !tex || tex.textureType != MTLTextureType2D) return;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger src_row = (NSUInteger)surface->row;
-    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
-    if (bpp && src_row >= tex.width * bpp && surface->first <= surface->length && needed <= surface->length - surface->first) {
+    NSUInteger src_row = (NSUInteger)row;
+    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
+    if (bpp && src_row >= tex.width * bpp && first <= surface->length && needed <= surface->length - first) {
         [tex replaceRegion:MTLRegionMake2D(0, 0, tex.width, tex.height)
                mipmapLevel:0
-                 withBytes:surface->mapped + surface->first
+                 withBytes:surface->mapped + first
                bytesPerRow:src_row];
     }
 }
@@ -2316,18 +2325,19 @@ static void upload_surface_standin(HvObject *o) {
 /* Upload guest surface bytes into a surface stand-in on the command buffer's blit encoder to avoid CPU/GPU races. */
 static void upload_surface_standin_blit(HvObject *o, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> *blit) {
     HvObject *surface = o ? o->surface : nil;
+    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !tex || tex.textureType != MTLTextureType2D) return;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger src_row = (NSUInteger)surface->row;
-    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
+    NSUInteger src_row = (NSUInteger)row;
+    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
     if (!bpp || src_row < tex.width * bpp) return;
-    if (buf && !tex.isFramebufferOnly && src_row % bpp == 0 && surface->first % bpp == 0 &&
-        surface->first <= buf.length && needed <= buf.length - surface->first) {
+    if (buf && !tex.isFramebufferOnly && src_row % bpp == 0 && first % bpp == 0 &&
+        first <= buf.length && needed <= buf.length - first) {
         if (!*blit) *blit = [cb blitCommandEncoder];
         [*blit copyFromBuffer:buf
-                 sourceOffset:surface->first
+                 sourceOffset:first
             sourceBytesPerRow:src_row
           sourceBytesPerImage:0
                    sourceSize:MTLSizeMake(tex.width, tex.height, 1)
@@ -2351,26 +2361,28 @@ static void upload_surface_standin_blit(HvObject *o, id<MTLCommandBuffer> cb, id
 #define STANDIN_REFRESH_MAX ((uint64_t)4 << 20)
 static BOOL standin_refreshable(HvObject *o) {
     HvObject *surface = o ? o->surface : nil;
+    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !buf || !tex || tex.textureType != MTLTextureType2D || tex.isFramebufferOnly) return NO;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
-    return bpp && needed && needed <= STANDIN_REFRESH_MAX && surface->row >= tex.width * bpp && surface->row % bpp == 0 &&
-           surface->first % bpp == 0 && surface->first <= buf.length && needed <= buf.length - surface->first;
+    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
+    return bpp && needed && needed <= STANDIN_REFRESH_MAX && row >= tex.width * bpp && row % bpp == 0 &&
+           first % bpp == 0 && first <= buf.length && needed <= buf.length - first;
 }
 
 /* Copy GPU-written surface stand-in pixels back into the surface's guest-backed buffer. */
 static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> *blit) {
     HvObject *surface = o ? o->surface : nil;
+    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !buf || !tex || tex.textureType != MTLTextureType2D || tex.isFramebufferOnly) return NO;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger dst_row = (NSUInteger)surface->row;
-    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
-    if (!bpp || dst_row < tex.width * bpp || dst_row % bpp != 0 || surface->first % bpp != 0 ||
-        surface->first > buf.length || needed > buf.length - surface->first)
+    NSUInteger dst_row = (NSUInteger)row;
+    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
+    if (!bpp || dst_row < tex.width * bpp || dst_row % bpp != 0 || first % bpp != 0 ||
+        first > buf.length || needed > buf.length - first)
         return NO;
     if (!*blit) *blit = [cb blitCommandEncoder];
     [*blit copyFromTexture:tex
@@ -2379,7 +2391,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
               sourceOrigin:MTLOriginMake(0, 0, 0)
                 sourceSize:MTLSizeMake(tex.width, tex.height, 1)
                   toBuffer:buf
-         destinationOffset:surface->first
+         destinationOffset:first
     destinationBytesPerRow:dst_row
   destinationBytesPerImage:0];
     return YES;
@@ -2443,11 +2455,16 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         if (plane == -2 && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && t.sampleCount == 1 &&
                  hv_pvg_video_view_bytes(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat) >= 0) {
             o->object = [self repacked:t video:v plane:named];
+            if (!o->object) { /* a stand-in from the plane's guest bytes, refreshed each exec (standin_refreshable) */
+                o->standin_at = YES;
+                o->standin_first = surface->first + v->plane[named].offset;
+                o->standin_row = v->plane[named].row;
+            }
             static int told;
-            if (told++ < 8)
+            if (told++ < 32)
                 fprintf(stderr, "hengevm: pvg-metal: surface %llu: format %lu %lux%lu over plane %u's bytes (%s)\n", h.mapping,
                         (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named,
-                        o->object ? "a linear texture on its IOSurface" : "not possible: left empty");
+                        o->object ? "a linear texture on its IOSurface" : "a stand-in copied from the plane");
         }
         else if (plane < 0) {
             const HvVideoPlane *np = named < v->plane_count ? &v->plane[named] : NULL;
@@ -2468,7 +2485,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
             }
         }
     }
-    if (!o->object && surface->object) {
+    if (!o->object && surface->object && !o->standin_at) {
         id<MTLBuffer> buf = surface->object;
         MTLTextureUsage saved_usage = t.usage;
         t.allowGPUOptimizedContents = NO;
@@ -2493,7 +2510,8 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         if (!o->object) t.usage = saved_usage;
     }
     if (!o->object) {
-        [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
+        if (!o->standin_at)
+            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModeShared;
         if (![self refuse:t what:@"surface stand-in"]) {
             o->object = [device newTextureWithDescriptor:t];

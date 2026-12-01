@@ -102,6 +102,10 @@ enum HardwareKeys {
                 continue
             }
             let usage = UInt8(raw)
+            if usage == capsLock {
+                capsLockPress(down: down)
+                continue
+            }
             henge_vm_key_hid(usage, down ? 1 : 0)
             if usage < 0xe0 { lastKey = CACurrentMediaTime() }
             if down, usage == 0x28 || usage == 0x58 { Keys.lastEnter = Date() } // Return, or Enter on a keypad
@@ -120,6 +124,31 @@ enum HardwareKeys {
     static func releaseAll() {
         for usage in held { henge_vm_key_hid(usage, 0) }
         held.removeAll()
+        if capsDown != nil { capsDown = nil; henge_vm_key_hid(capsLock, 0) }
+    }
+
+    private static let capsLock: UInt8 = 0x39
+    /// When Caps Lock went down on the Mac, while it is.
+    private static var capsDown: CFTimeInterval?
+    /// Caps Lock toggles on the iPad at once, however short the press, and iPadOS often hands its press and release
+    /// over together. macOS takes a Caps Lock press only if it lasts, and both arriving in one moment was missed: the
+    /// Mac's Caps Lock was then the opposite of the iPad's from there on. Its release goes to the Mac no sooner than
+    /// 0.12 s after its press (the helper also turns macOS's Caps Lock delay off).
+    private static func capsLockPress(down: Bool) {
+        if down {
+            guard capsDown == nil else { return }
+            capsDown = CACurrentMediaTime()
+            henge_vm_key_hid(capsLock, 1)
+            return
+        }
+        guard let at = capsDown else { return }
+        let wait = 0.12 - (CACurrentMediaTime() - at)
+        let release = {
+            guard capsDown == at else { return }
+            capsDown = nil
+            henge_vm_key_hid(capsLock, 0)
+        }
+        if wait > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: release) } else { release() }
     }
 }
 
