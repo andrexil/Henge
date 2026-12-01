@@ -176,9 +176,11 @@ struct SettingsView: View {
             }
             .listRowBackground(Desk.card)
             Section {
-                ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
+                Button { ShareSheet.present(HengeLog.logFileURL) } label: {
+                    Label("Share henge.log", systemImage: "square.and.arrow.up")
+                }
                 if freezes > 0 {
-                    ShareLink(item: FreezeLog.url) {
+                    Button { ShareSheet.present(FreezeLog.url) } label: {
                         Label("Share Freeze Log (\(freezes))", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -267,5 +269,25 @@ enum FreezeLog {
     static func count() -> Int {
         guard let data = try? Data(contentsOf: url) else { return 0 }
         return data.reduce(0) { $0 + ($1 == UInt8(ascii: "\n") ? 1 : 0) }
+    }
+}
+
+/// The share sheet, from UIKit. SwiftUI's ShareLink inside a Form on iPadOS 26 anchors its popover to the floating
+/// tab bar, where it opens as an empty sliver nobody can use; this one opens in the middle of the screen.
+@MainActor
+enum ShareSheet {
+    static func present(_ url: URL) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.filter { $0.activationState == .foregroundActive }.flatMap(\.windows).first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.flatMap(\.windows).first
+        guard var top = window?.rootViewController else { return }
+        while let shown = top.presentedViewController, !shown.isBeingDismissed { top = shown }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
+            popover.permittedArrowDirections = []
+        }
+        top.present(sheet, animated: true)
     }
 }
