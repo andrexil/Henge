@@ -1422,7 +1422,7 @@ static void pipeline_timed(HvReplay *r, double t) {
                         (unsigned long)c.writeMask);
             }
         }
-        if (state && tag == 0xe && hv_pvg_tracing()) { /* the name the trace gives it (trace:  pipeline) */
+        if (state && tag == 0xe) { /* the name the trace gives it (trace:  pipeline), kept from the start: most are made before a trace */
             MTLRenderPipelineDescriptor *rp = descriptor;
             objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
         }
@@ -1624,6 +1624,21 @@ static void pipeline_timed(HvReplay *r, double t) {
     }
     if (need + 12 + (v2 ? 0x27 : 0x18) > size) { [self complain:@"texture entry cut short"]; return; }
     MTLTextureDescriptor *t = v2 ? descriptor_v2(rec + 12) : descriptor_v1(rec + 12);
+    { /* One- and two-channel textures (masks, grey with alpha) are where a lost swizzle shows: the first few records
+         whole, with the swizzle used, so a log says where the guest's own is */
+        static int told;
+        uint32_t f = (uint32_t)t.pixelFormat;
+        if ((f == MTLPixelFormatRG8Unorm || f == MTLPixelFormatR8Unorm || f == MTLPixelFormatA8Unorm) && told < 12) {
+            told++;
+            uint64_t left = size - (uint64_t)(rec - d), n = left < 96 ? left : 96;
+            char hex[200];
+            for (uint64_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", rec[i]);
+            hex[2 * n] = 0;
+            MTLTextureSwizzleChannels sw = t.swizzle;
+            fprintf(stderr, "hengevm: pvg-metal: texture tag 0x%x fmt %u %lux%lu swizzle %d%d%d%d record %s\n", tag, f,
+                    (unsigned long)t.width, (unsigned long)t.height, sw.red, sw.green, sw.blue, sw.alpha, hex);
+        }
+    }
     t.storageMode = MTLStorageModePrivate;
     MTLTextureUsage orig_usage = t.usage;
     t.usage |= MTLTextureUsageShaderRead;
