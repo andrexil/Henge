@@ -930,6 +930,20 @@ static MTLPixelFormat guest_format(uint32_t f) {
 }
 
 /* The two serialized forms of a texture description. */
+/* A Mac's GPU draws into a texture made without render target use, and apps rely on it: OpenCode on macOS 13 draws its
+   whole 1280x800 window into one, and with the pass dropped as Metal's rules have it, the window drew wrong. A 2D
+   texture of a colour format macOS could draw into, single-sampled and unswizzled, is made with render target use. */
+static void allow_render(MTLTextureDescriptor *t) {
+    if (t.usage & MTLTextureUsageRenderTarget) return;
+    if ((t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) || t.sampleCount > 1) return;
+    if (!hv_pvg_color_format((uint32_t)t.pixelFormat) || getenv("HV_PVG_STRICT_RENDER")) return;
+    MTLTextureSwizzleChannels sw = t.swizzle;
+    if (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen || sw.blue != MTLTextureSwizzleBlue ||
+        sw.alpha != MTLTextureSwizzleAlpha)
+        return;
+    t.usage |= MTLTextureUsageRenderTarget;
+}
+
 static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
     MTLTextureDescriptor *t = [MTLTextureDescriptor new];
     t.textureType = (MTLTextureType)(d[0] & 0xf);
@@ -942,6 +956,7 @@ static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
     t.sampleCount = *(const uint16_t *)(d + 18);
     t.arrayLength = *(const uint16_t *)(d + 20);
     descriptor_common(t, d[0], *(const uint16_t *)(d + 22));
+    allow_render(t);
     return t;
 }
 
@@ -960,6 +975,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     t.swizzle = safe_swizzle(d + 0x23, d, 0x27, "texture");
     if (t.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) /* Metal aborts on a swizzled render target or ShaderWrite texture */
         t.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+    allow_render(t);
     return t;
 }
 

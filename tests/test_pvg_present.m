@@ -3071,6 +3071,15 @@ static void test_dock_badge_metal_fixes(void) {
     MTLTextureDescriptor *sw_t = descriptor_v2(v2);
     CHECK(sw_t.swizzle.red == MTLTextureSwizzleRed && sw_t.swizzle.blue == MTLTextureSwizzleBlue,
           "descriptor_v2 clears non-identity swizzle for ShaderWrite");
+    CHECK(sw_t.usage & MTLTextureUsageRenderTarget, "descriptor_v2: a 2D colour texture may be drawn into, as on a Mac");
+    v2[0x23] = v2[0x24] = v2[0x25] = v2[0x26] = 0;
+    uint32_t read_only = MTLTextureUsageShaderRead;
+    memcpy(v2 + 3, &read_only, 4);
+    v2[0x23] = (uint8_t)MTLTextureSwizzleBlue, v2[0x24] = (uint8_t)MTLTextureSwizzleGreen;
+    v2[0x25] = (uint8_t)MTLTextureSwizzleRed, v2[0x26] = (uint8_t)MTLTextureSwizzleAlpha;
+    MTLTextureDescriptor *swz_read = descriptor_v2(v2);
+    CHECK(!(swz_read.usage & MTLTextureUsageRenderTarget) && swz_read.swizzle.red == MTLTextureSwizzleBlue,
+          "descriptor_v2: a swizzled read-only texture keeps its swizzle and gets no render target use");
 
     MTLTextureDescriptor *srgb_t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
                                                                                       width:16
