@@ -316,6 +316,7 @@ int henge_vm_start_mode(uint32_t *width, uint32_t *height, uint32_t *scale);
 /* The picture macOS shows now, in its own pixels: what the screen fits to the layer. 0, or -1 before. */
 int henge_vm_picture_size(int *width, int *height);
 void henge_vm_key(uint16_t code, int down);
+void henge_vm_gpu_trace(int on); /* the GPU command trace into the log, on or off (Settings › Record GPU Trace) */
 void henge_vm_key_hid(uint8_t usage, int down); /* a hardware keyboard: iOS gives each key's HID usage */
 /* A key Henge types for the person (TypingQueue: dictation, the password, a paste): not a press of theirs. */
 void henge_vm_key_typed(uint16_t code, int down);

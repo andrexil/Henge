@@ -26,6 +26,8 @@ enum { HV_PVG_STAGE_QUEUED, HV_PVG_STAGE_WORKER, HV_PVG_STAGE_GPU, HV_PVG_STAGE_
 void hv_pvg_lite_stages(HvPvgLite *p, uint32_t ms[HV_PVG_STAGES]);
 /* The GPU trace is on: HV_PVG_TRACE_FILE names a file that exists (looked for at most once a second). Any thread. */
 int hv_pvg_tracing(void);
+/* The trace on or off from the app (Record GPU Trace), whatever the file says. Any thread. */
+void hv_pvg_trace_set(int on);
 
 /* Between the device and its Metal side (pvg_metal.m). */
 typedef struct HvPvgMetal HvPvgMetal;

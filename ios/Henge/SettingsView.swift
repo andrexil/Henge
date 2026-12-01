@@ -315,11 +315,13 @@ enum ShareSheet {
             }
             try? FileManager.default.removeItem(at: file)
             FileManager.default.createFile(atPath: file.path, contents: Data())
+            henge_vm_gpu_trace(1)
             HengeLog.log("trace", "GPU trace on for \(Self.length) s")
             for left in stride(from: Self.length, to: 0, by: -1) {
                 status = "Tracing… \(left) s"
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
+            henge_vm_gpu_trace(0)
             try? FileManager.default.removeItem(at: file)
             HengeLog.log("trace", "GPU trace off")
             status = "Trace done: share henge.log"

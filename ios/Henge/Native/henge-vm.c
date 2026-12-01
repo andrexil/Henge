@@ -586,6 +586,9 @@ static void deliver_modifiers_up(const HvFenceEvent *e) {
 void henge_vm_modifiers_up(void) {
     if (let_go()) hv_fence_send(&(HvFenceEvent){.deliver = deliver_modifiers_up});
 }
+void hv_pvg_trace_set(int on); /* devices/pvg_lite.c */
+void henge_vm_gpu_trace(int on) { hv_pvg_trace_set(on); }
+
 void henge_vm_key_hid(uint8_t usage, int down) {
     if (!(down ? input() : let_go())) return;
     if (down) keys_pressed++, pressed();

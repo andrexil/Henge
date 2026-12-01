@@ -515,15 +515,24 @@ static void display_ack(HvPvgLite *p, uint32_t seq) {
 
 /* HV_PVG_TRACE_FILE names a file that exists: looked for at most once a second, so it can still be made or removed
    while the Mac runs (the iPad app always names Documents/trace-on), with no file-system call per command. */
+static _Atomic int trace_asked; /* hv_pvg_trace_set: the app's Record GPU Trace, without the file */
+
+void hv_pvg_trace_set(int on) {
+    atomic_store_explicit(&trace_asked, on != 0, memory_order_relaxed);
+    fprintf(stderr, "hengevm: pvg: GPU trace %s, as the app asks\n", on ? "on" : "off");
+}
+
 int hv_pvg_tracing(void) {
     static _Atomic uint64_t looked; /* ns, monotonic; 0: never */
     static _Atomic int on;
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), then = atomic_load_explicit(&looked, memory_order_relaxed);
     if ((!then || (int64_t)(now - then) >= 1000000000) && atomic_compare_exchange_strong(&looked, &then, now ? now : 1)) {
         const char *f = getenv("HV_PVG_TRACE_FILE");
-        atomic_store_explicit(&on, f && access(f, F_OK) == 0, memory_order_relaxed);
+        int was = atomic_load_explicit(&on, memory_order_relaxed), is = f && access(f, F_OK) == 0;
+        atomic_store_explicit(&on, is, memory_order_relaxed);
+        if (is != was) fprintf(stderr, "hengevm: pvg: GPU trace %s (%s)\n", is ? "on" : "off", f ? f : "no HV_PVG_TRACE_FILE");
     }
-    return atomic_load_explicit(&on, memory_order_relaxed);
+    return atomic_load_explicit(&on, memory_order_relaxed) || atomic_load_explicit(&trace_asked, memory_order_relaxed);
 }
 
 static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
