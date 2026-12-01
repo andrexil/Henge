@@ -142,7 +142,6 @@ typedef struct {
     _Atomic int backs_due;
     os_unfair_lock video_lock, reader_lock;
     uint64_t held; /* its IOSurface's and shadow's bytes (HvReplay's planar_kept) */
-    id<MTLBuffer> bytes; /* its IOSurface's memory as a buffer, for views in other-sized elements (hv_pvg_video_view_bytes) */
 }
 @end
 @implementation HvVideo
@@ -2113,32 +2112,23 @@ static void back_once(NSMutableArray<HvObject *> *writeback, HvObject *s) {
     [writeback addObject:s];
 }
 
-/* A texture over a video surface's plane read in other-sized elements (hv_pvg_video_view_bytes): a linear texture on
-   the IOSurface's own memory, at that plane, with its rows, so it sees what sync_iosurface copies in as views made with
-   newTextureWithDescriptor:iosurface:plane: do. nil if Metal can't lay one there. */
-- (id<MTLTexture>)repacked:(MTLTextureDescriptor *)t video:(HvVideo *)v plane:(uint32_t)plane {
-    IOSurfaceRef s = v->iosurface;
-    if (!s || plane >= IOSurfaceGetPlaneCount(s)) return nil;
-    if (!v->bytes) {
-        void *base = IOSurfaceGetBaseAddress(s);
-        size_t size = IOSurfaceGetAllocSize(s);
-        if (!base || !size || (uintptr_t)base % vm_page_size || size % vm_page_size) return nil;
-        CFRetain(s); /* the buffer outlives HvVideo's own hold if a texture over it does */
-        v->bytes = [device newBufferWithBytesNoCopy:base length:size options:MTLResourceStorageModeShared
-                                        deallocator:^(void *at, NSUInteger n) { (void)at, (void)n; CFRelease(s); }];
-        if (!v->bytes) { CFRelease(s); return nil; }
-    }
-    uint64_t offset = (uint64_t)((uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, plane) - (uint8_t *)IOSurfaceGetBaseAddress(s));
-    uint64_t row = IOSurfaceGetBytesPerRowOfPlane(s, plane);
+/* A texture over a video surface's plane read in other-sized elements (hv_pvg_video_view_bytes), on the guest's own
+   pages (the surface's buffer) at that plane, with the guest's rows: what the guest wrote is there at once, with no
+   copy into the IOSurface to wait for, which missed icons macOS 13 decoded later (they came and went with the
+   refresh rate). nil where Metal can't lay one there: a stand-in from those pages instead (standin_first). */
+- (id<MTLTexture>)repackedGuest:(MTLTextureDescriptor *)t surface:(HvObject *)surface plane:(HvVideoPlane)p {
+    id<MTLBuffer> buf = surface->object;
+    if (!buf || !surface->mapping_in_buffer) return nil;
+    uint64_t offset = surface->first + p.offset, row = p.row;
     t.storageMode = MTLStorageModeShared;
     t.allowGPUOptimizedContents = NO;
-    if ([self refuse:t what:@"video plane read in other elements" buffer:v->bytes.length offset:offset row:row] ||
-        !linear_texture_fits(device, t, offset, row, v->bytes.length))
+    if ([self refuse:t what:@"video plane read in other elements" buffer:buf.length offset:offset row:row] ||
+        !linear_texture_fits(device, t, offset, row, buf.length))
         return nil;
-    id<MTLTexture> made = [v->bytes newTextureWithDescriptor:t offset:offset bytesPerRow:row];
+    id<MTLTexture> made = [buf newTextureWithDescriptor:t offset:offset bytesPerRow:row];
     if (!made && (t.usage & ~MTLTextureUsageShaderRead)) {
         t.usage = MTLTextureUsageShaderRead;
-        made = [v->bytes newTextureWithDescriptor:t offset:offset bytesPerRow:row];
+        made = [buf newTextureWithDescriptor:t offset:offset bytesPerRow:row];
     }
     return made;
 }
@@ -2463,7 +2453,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         BOOL whole = plane == 0 && !hv_pvg_linear_bpp((uint32_t)t.pixelFormat); /* a YCbCr format: the whole surface */
         if (plane == -2 && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && t.sampleCount == 1 &&
                  hv_pvg_video_view_bytes(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat) >= 0) {
-            o->object = [self repacked:t video:v plane:named];
+            o->object = [self repackedGuest:t surface:surface plane:v->plane[named]];
             if (!o->object) { /* a stand-in from the plane's guest bytes, refreshed each exec (standin_refreshable) */
                 o->standin_at = YES;
                 o->standin_first = surface->first + v->plane[named].offset;
@@ -2473,7 +2463,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
             if (told++ < 32)
                 fprintf(stderr, "hengevm: pvg-metal: surface %llu: format %lu %lux%lu over plane %u's bytes (%s)\n", h.mapping,
                         (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named,
-                        o->object ? "a linear texture on its IOSurface" : "a stand-in copied from the plane");
+                        o->object ? "a linear texture on the Mac's own pages" : "a stand-in copied from the plane");
         }
         else if (plane < 0) {
             const HvVideoPlane *np = named < v->plane_count ? &v->plane[named] : NULL;
