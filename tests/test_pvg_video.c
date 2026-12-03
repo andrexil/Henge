@@ -68,15 +68,6 @@ static void test_view_plane(void) {
     CHECK(hv_pvg_video_view_plane(nv12, 2, 0, 960, 540, 10) == 0, "a smaller view of the plane, as Metal allows");
     CHECK(hv_pvg_video_view_plane(nv12, 2, 2, 960, 540, 30) == -1, "plane 2 of two: none");
     CHECK(hv_pvg_video_view_plane(nv12, 2, 0xffff, 960, 540, 30) == -1, "plane 65535: none");
-    /* macOS 13's icons: a '420f' surface's planes read as RGBA8 (70), a quarter (luma) or half (chroma) as wide */
-    const HvVideoPlane icon[2] = {{64, 320, 320, 320, 320, 1}, {102464, 320, 160, 320, 160, 2}};
-    CHECK(hv_pvg_video_view_plane(icon, 2, 0, 80, 320, 70) == -2, "RGBA8 80x320 on 1-byte luma: not as Metal's plane view");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 0, 80, 320, 70) == 0, "...but its rows fit the plane's bytes");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 1, 80, 160, 70) == 1, "RGBA8 80x160 on 2-byte chroma: fits in bytes");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 0, 81, 320, 70) == -2, "a pixel past the row's bytes: no");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 1, 80, 161, 70) == -2, "a row past the plane: no");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 2, 80, 160, 70) == -1, "plane 2 of two: none");
-    CHECK(hv_pvg_video_view_bytes(icon, 2, 0, 0, 320, 70) == -2, "no width");
     CHECK(hv_pvg_video_view_plane(p010, 2, 0, 1920, 1080, 20) == 0, "P010 R16: luma");
     CHECK(hv_pvg_video_view_plane(p010, 2, 1, 960, 540, 60) == 1, "P010 RG16: chroma");
     CHECK(hv_pvg_video_view_plane(nv12, 2, 0, 1920, 1080, 500) == 0, "a YCbCr format: the whole surface");

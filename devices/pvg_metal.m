@@ -208,8 +208,6 @@ typedef struct {
     uint64_t copied_sync_tick;
     uint64_t standin_dl_tick;
     uint64_t standin_ul_tick; /* the exec that last uploaded this stand-in from its surface (once an exec) */
-    BOOL standin_at; /* a stand-in of a video plane: its pixels at standin_first, rows standin_row apart (standin_first()) */
-    uint64_t standin_first, standin_row;
     BOOL standin_dl_ok;
     uint32_t retries; /* a mapped texture made before its surface was described: tried again on later uses */
     uint8_t described[0x30]; /* a surface: the older driver's compact description it was made from */
@@ -930,20 +928,6 @@ static MTLPixelFormat guest_format(uint32_t f) {
 }
 
 /* The two serialized forms of a texture description. */
-/* A Mac's GPU draws into a texture made without render target use, and apps rely on it: OpenCode on macOS 13 draws its
-   whole 1280x800 window into one, and with the pass dropped as Metal's rules have it, the window drew wrong. A 2D
-   texture of a colour format macOS could draw into, single-sampled and unswizzled, is made with render target use. */
-static void allow_render(MTLTextureDescriptor *t) {
-    if (t.usage & MTLTextureUsageRenderTarget) return;
-    if ((t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) || t.sampleCount > 1) return;
-    if (!hv_pvg_color_format((uint32_t)t.pixelFormat) || getenv("HV_PVG_STRICT_RENDER")) return;
-    MTLTextureSwizzleChannels sw = t.swizzle;
-    if (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen || sw.blue != MTLTextureSwizzleBlue ||
-        sw.alpha != MTLTextureSwizzleAlpha)
-        return;
-    t.usage |= MTLTextureUsageRenderTarget;
-}
-
 static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
     MTLTextureDescriptor *t = [MTLTextureDescriptor new];
     t.textureType = (MTLTextureType)(d[0] & 0xf);
@@ -956,7 +940,6 @@ static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
     t.sampleCount = *(const uint16_t *)(d + 18);
     t.arrayLength = *(const uint16_t *)(d + 20);
     descriptor_common(t, d[0], *(const uint16_t *)(d + 22));
-    allow_render(t);
     return t;
 }
 
@@ -975,7 +958,6 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     t.swizzle = safe_swizzle(d + 0x23, d, 0x27, "texture");
     if (t.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) /* Metal aborts on a swizzled render target or ShaderWrite texture */
         t.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
-    allow_render(t);
     return t;
 }
 
@@ -1039,15 +1021,6 @@ static BOOL is_srgb_format(uint32_t f) {
     return f == 11 || f == 31 || f == 71 || f == 81 || f == 553 || f == 555;
 }
 
-/* Apple's GPUs write 8-bit sRGB textures from shaders (encoding as they write); Metal refuses ShaderWrite on sRGB only
-   where the GPU can't (its validation layer stops the app). macOS 13 renders app icons with compute kernels into
-   RGBA8/BGRA8 sRGB surfaces: with the write dropped, those icons stayed blank. */
-static BOOL srgb_writable(id<MTLDevice> device, uint32_t f) {
-    if (f != MTLPixelFormatRGBA8Unorm_sRGB && f != MTLPixelFormatBGRA8Unorm_sRGB) return NO;
-    if (getenv("HV_PVG_NO_SRGB_WRITE")) return NO;
-    return [device respondsToSelector:@selector(supportsFamily:)] && [device supportsFamily:MTLGPUFamilyApple7];
-}
-
 - (BOOL)refuse:(MTLTextureDescriptor *)t what:(NSString *)what buffer:(uint64_t)len offset:(uint64_t)offset row:(uint64_t)row {
     if (len) t.allowGPUOptimizedContents = NO;
     uint64_t extra = (uint64_t)t.usage & ~(uint64_t)HV_PVG_USAGE_OK;
@@ -1055,7 +1028,7 @@ static BOOL srgb_writable(id<MTLDevice> device, uint32_t f) {
         [self complain:[NSString stringWithFormat:@"%@: usage bits %llx dropped", what, extra]];
         t.usage = (MTLTextureUsage)((uint64_t)t.usage & HV_PVG_USAGE_OK);
     }
-    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat) && !srgb_writable(device, (uint32_t)t.pixelFormat)) {
+    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat)) {
         [self complain:[NSString stringWithFormat:@"%@: ShaderWrite dropped on sRGB format %lu", what, (unsigned long)t.pixelFormat]];
         t.usage &= ~MTLTextureUsageShaderWrite;
     }
@@ -1422,7 +1395,7 @@ static void pipeline_timed(HvReplay *r, double t) {
                         (unsigned long)c.writeMask);
             }
         }
-        if (state && tag == 0xe) { /* the name the trace gives it (trace:  pipeline), kept from the start: most are made before a trace */
+        if (state && tag == 0xe && hv_pvg_tracing()) { /* the name the trace gives it (trace:  pipeline) */
             MTLRenderPipelineDescriptor *rp = descriptor;
             objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
         }
@@ -1624,21 +1597,6 @@ static void pipeline_timed(HvReplay *r, double t) {
     }
     if (need + 12 + (v2 ? 0x27 : 0x18) > size) { [self complain:@"texture entry cut short"]; return; }
     MTLTextureDescriptor *t = v2 ? descriptor_v2(rec + 12) : descriptor_v1(rec + 12);
-    { /* One- and two-channel textures (masks, grey with alpha) are where a lost swizzle shows: the first few records
-         whole, with the swizzle used, so a log says where the guest's own is */
-        static int told;
-        uint32_t f = (uint32_t)t.pixelFormat;
-        if ((f == MTLPixelFormatRG8Unorm || f == MTLPixelFormatR8Unorm || f == MTLPixelFormatA8Unorm) && told < 12) {
-            told++;
-            uint64_t left = size - (uint64_t)(rec - d), n = left < 96 ? left : 96;
-            char hex[200];
-            for (uint64_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", rec[i]);
-            hex[2 * n] = 0;
-            MTLTextureSwizzleChannels sw = t.swizzle;
-            fprintf(stderr, "hengevm: pvg-metal: texture tag 0x%x fmt %u %lux%lu swizzle %d%d%d%d record %s\n", tag, f,
-                    (unsigned long)t.width, (unsigned long)t.height, sw.red, sw.green, sw.blue, sw.alpha, hex);
-        }
-    }
     t.storageMode = MTLStorageModePrivate;
     MTLTextureUsage orig_usage = t.usage;
     t.usage |= MTLTextureUsageShaderRead;
@@ -2143,27 +2101,6 @@ static void back_once(NSMutableArray<HvObject *> *writeback, HvObject *s) {
     [writeback addObject:s];
 }
 
-/* A texture over a video surface's plane read in other-sized elements (hv_pvg_video_view_bytes), on the guest's own
-   pages (the surface's buffer) at that plane, with the guest's rows: what the guest wrote is there at once, with no
-   copy into the IOSurface to wait for, which missed icons macOS 13 decoded later (they came and went with the
-   refresh rate). nil where Metal can't lay one there: a stand-in from those pages instead (standin_first). */
-- (id<MTLTexture>)repackedGuest:(MTLTextureDescriptor *)t surface:(HvObject *)surface plane:(HvVideoPlane)p {
-    id<MTLBuffer> buf = surface->object;
-    if (!buf || !surface->mapping_in_buffer) return nil;
-    uint64_t offset = surface->first + p.offset, row = p.row;
-    t.storageMode = MTLStorageModeShared;
-    t.allowGPUOptimizedContents = NO;
-    if ([self refuse:t what:@"video plane read in other elements" buffer:buf.length offset:offset row:row] ||
-        !linear_texture_fits(device, t, offset, row, buf.length))
-        return nil;
-    id<MTLTexture> made = [buf newTextureWithDescriptor:t offset:offset bytesPerRow:row];
-    if (!made && (t.usage & ~MTLTextureUsageShaderRead)) {
-        t.usage = MTLTextureUsageShaderRead;
-        made = [buf newTextureWithDescriptor:t offset:offset bytesPerRow:row];
-    }
-    return made;
-}
-
 /* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes). */
 - (HvObject *)newSurface:(uint64_t)mapping {
     if (mapping < HV_PVG_MAPPING_IDS && (unmapped[mapping / 8] >> (mapping % 8) & 1)) return nil;
@@ -2182,16 +2119,6 @@ static void back_once(NSMutableArray<HvObject *> *writeback, HvObject *s) {
     uint32_t compact_planes = 1;
     if (compact) memcpy(&compact_planes, desc + 0x24, 4);
     uint8_t planes = compact ? (uint8_t)MIN(MAX(compact_planes, 1u), 4u) : desc[0x3e];
-    if (compact && planes > 1) {
-        /* The older driver's multi-plane description, as written: macOS 13 shows some icons blank where its views of
-           these don't fit the planes read from it, and its layout may not be macOS 14's. A few, for the log. */
-        static int dumped;
-        if (dumped++ < 12) {
-            char hex[0xc0 * 2 + 0xc0 / 16 + 1], *at = hex;
-            for (int i = 0; i < 0xc0; i++) at += snprintf(at, (size_t)(hex + sizeof hex - at), "%s%02x", i && !(i % 16) ? " " : "", desc[i]);
-            fprintf(stderr, "hengevm: pvg-metal: surface %llu: %u planes, compact description %s\n", mapping, planes, hex);
-        }
-    }
     memcpy(&list, desc, 4), memcpy(&alloc, desc + 0x18, 8), memcpy(&row, desc + 0x30, 8), memcpy(&first, desc + 0x60, 4);
     if (compact) {
         uint32_t a32, r32;
@@ -2329,25 +2256,18 @@ static HvObject *surface_standin_root(HvObject *o) {
     return nil;
 }
 
-/* Where a stand-in's pixels are in its surface's guest buffer: the surface's first byte and rows, or, for a view of one
-   plane of a video surface read in other-sized elements (hv_pvg_video_view_bytes) that Metal can't lay a linear
-   texture over, that plane's. */
-static uint64_t standin_first(HvObject *o) { return o->standin_at ? o->standin_first : o->surface ? o->surface->first : 0; }
-static uint64_t standin_row(HvObject *o) { return o->standin_at ? o->standin_row : o->surface ? o->surface->row : 0; }
-
 /* Upload guest surface bytes into a non-linear surface stand-in texture (MTLStorageModeShared). */
 static void upload_surface_standin(HvObject *o) {
     HvObject *surface = o ? o->surface : nil;
-    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     if (!surface || !surface->mapped || !tex || tex.textureType != MTLTextureType2D) return;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger src_row = (NSUInteger)row;
-    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
-    if (bpp && src_row >= tex.width * bpp && first <= surface->length && needed <= surface->length - first) {
+    NSUInteger src_row = (NSUInteger)surface->row;
+    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
+    if (bpp && src_row >= tex.width * bpp && surface->first <= surface->length && needed <= surface->length - surface->first) {
         [tex replaceRegion:MTLRegionMake2D(0, 0, tex.width, tex.height)
                mipmapLevel:0
-                 withBytes:surface->mapped + first
+                 withBytes:surface->mapped + surface->first
                bytesPerRow:src_row];
     }
 }
@@ -2355,19 +2275,18 @@ static void upload_surface_standin(HvObject *o) {
 /* Upload guest surface bytes into a surface stand-in on the command buffer's blit encoder to avoid CPU/GPU races. */
 static void upload_surface_standin_blit(HvObject *o, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> *blit) {
     HvObject *surface = o ? o->surface : nil;
-    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !tex || tex.textureType != MTLTextureType2D) return;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger src_row = (NSUInteger)row;
-    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
+    NSUInteger src_row = (NSUInteger)surface->row;
+    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
     if (!bpp || src_row < tex.width * bpp) return;
-    if (buf && !tex.isFramebufferOnly && src_row % bpp == 0 && first % bpp == 0 &&
-        first <= buf.length && needed <= buf.length - first) {
+    if (buf && !tex.isFramebufferOnly && src_row % bpp == 0 && surface->first % bpp == 0 &&
+        surface->first <= buf.length && needed <= buf.length - surface->first) {
         if (!*blit) *blit = [cb blitCommandEncoder];
         [*blit copyFromBuffer:buf
-                 sourceOffset:first
+                 sourceOffset:surface->first
             sourceBytesPerRow:src_row
           sourceBytesPerImage:0
                    sourceSize:MTLSizeMake(tex.width, tex.height, 1)
@@ -2391,28 +2310,26 @@ static void upload_surface_standin_blit(HvObject *o, id<MTLCommandBuffer> cb, id
 #define STANDIN_REFRESH_MAX ((uint64_t)4 << 20)
 static BOOL standin_refreshable(HvObject *o) {
     HvObject *surface = o ? o->surface : nil;
-    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !buf || !tex || tex.textureType != MTLTextureType2D || tex.isFramebufferOnly) return NO;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
-    return bpp && needed && needed <= STANDIN_REFRESH_MAX && row >= tex.width * bpp && row % bpp == 0 &&
-           first % bpp == 0 && first <= buf.length && needed <= buf.length - first;
+    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
+    return bpp && needed && needed <= STANDIN_REFRESH_MAX && surface->row >= tex.width * bpp && surface->row % bpp == 0 &&
+           surface->first % bpp == 0 && surface->first <= buf.length && needed <= buf.length - surface->first;
 }
 
 /* Copy GPU-written surface stand-in pixels back into the surface's guest-backed buffer. */
 static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> *blit) {
     HvObject *surface = o ? o->surface : nil;
-    uint64_t first = standin_first(o), row = standin_row(o);
     id<MTLTexture> tex = o ? o->object : nil;
     id<MTLBuffer> buf = surface ? surface->object : nil;
     if (!surface || surface->gone || !buf || !tex || tex.textureType != MTLTextureType2D || tex.isFramebufferOnly) return NO;
     NSUInteger bpp = pixel_bytes(tex.pixelFormat);
-    NSUInteger dst_row = (NSUInteger)row;
-    uint64_t needed = tex.height ? (tex.height - 1) * row + (uint64_t)tex.width * bpp : 0;
-    if (!bpp || dst_row < tex.width * bpp || dst_row % bpp != 0 || first % bpp != 0 ||
-        first > buf.length || needed > buf.length - first)
+    NSUInteger dst_row = (NSUInteger)surface->row;
+    uint64_t needed = tex.height ? (tex.height - 1) * surface->row + (uint64_t)tex.width * bpp : 0;
+    if (!bpp || dst_row < tex.width * bpp || dst_row % bpp != 0 || surface->first % bpp != 0 ||
+        surface->first > buf.length || needed > buf.length - surface->first)
         return NO;
     if (!*blit) *blit = [cb blitCommandEncoder];
     [*blit copyFromTexture:tex
@@ -2421,7 +2338,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
               sourceOrigin:MTLOriginMake(0, 0, 0)
                 sourceSize:MTLSizeMake(tex.width, tex.height, 1)
                   toBuffer:buf
-         destinationOffset:first
+         destinationOffset:surface->first
     destinationBytesPerRow:dst_row
   destinationBytesPerImage:0];
     return YES;
@@ -2460,7 +2377,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
     t.allowGPUOptimizedContents = NO;
     set_framebuffer_only(t, NO);
     t.usage |= MTLTextureUsageShaderRead;
-    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat) && !srgb_writable(device, (uint32_t)t.pixelFormat)) {
+    if ((t.usage & MTLTextureUsageShaderWrite) && is_srgb_format((uint32_t)t.pixelFormat)) {
         [self complain:[NSString stringWithFormat:@"surface %llu: ShaderWrite dropped on sRGB format %lu", h.mapping, (unsigned long)t.pixelFormat]];
         t.usage &= ~MTLTextureUsageShaderWrite;
     }
@@ -2482,27 +2399,9 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         uint32_t named = hv_pvg_video_record_plane(h.tag, h.d);
         int plane = hv_pvg_video_view_plane(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat);
         BOOL whole = plane == 0 && !hv_pvg_linear_bpp((uint32_t)t.pixelFormat); /* a YCbCr format: the whole surface */
-        if (plane == -2 && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && t.sampleCount == 1 &&
-                 hv_pvg_video_view_bytes(v->plane, v->plane_count, named, t.width, t.height, (uint32_t)t.pixelFormat) >= 0) {
-            o->object = [self repackedGuest:t surface:surface plane:v->plane[named]];
-            if (!o->object) { /* a stand-in from the plane's guest bytes, refreshed each exec (standin_refreshable) */
-                o->standin_at = YES;
-                o->standin_first = surface->first + v->plane[named].offset;
-                o->standin_row = v->plane[named].row;
-            }
-            static int told;
-            if (told++ < 32)
-                fprintf(stderr, "hengevm: pvg-metal: surface %llu: format %lu %lux%lu over plane %u's bytes (%s)\n", h.mapping,
-                        (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named,
-                        o->object ? "a linear texture on the Mac's own pages" : "a stand-in copied from the plane");
-        }
-        else if (plane < 0) {
-            const HvVideoPlane *np = named < v->plane_count ? &v->plane[named] : NULL;
-            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu %lux%lu on plane %u of %u: %s (plane %llux%llu, %u bytes each, row %llu, at %llu)",
-                            h.mapping, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, named, v->plane_count,
-                            plane == -1 ? "no such plane" : "doesn't fit it", np ? np->width : 0, np ? np->rows : 0, np ? np->bpe : 0,
-                            np ? np->row : 0, np ? np->offset : 0]];
-        }
+        if (plane < 0)
+            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu %lux%lu on plane %u of %u: %s", h.mapping, (unsigned long)t.pixelFormat,
+                            (unsigned long)t.width, (unsigned long)t.height, named, v->plane_count, plane == -1 ? "no such plane" : "doesn't fit it"]];
         else if (t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 || t.sampleCount != 1 ||
                  (whole && (t.width > IOSurfaceGetWidth(v->iosurface) || t.height > IOSurfaceGetHeight(v->iosurface))))
             [self complain:[NSString stringWithFormat:@"surface %llu: a %lux%lu type %lu texture over its planes", h.mapping, (unsigned long)t.width,
@@ -2515,7 +2414,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
             }
         }
     }
-    if (!o->object && surface->object && !o->standin_at) {
+    if (!o->object && surface->object) {
         id<MTLBuffer> buf = surface->object;
         MTLTextureUsage saved_usage = t.usage;
         t.allowGPUOptimizedContents = NO;
@@ -2540,8 +2439,7 @@ static BOOL download_surface_standin(HvObject *o, id<MTLCommandBuffer> cb, id<MT
         if (!o->object) t.usage = saved_usage;
     }
     if (!o->object) {
-        if (!o->standin_at)
-            [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
+        [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModeShared;
         if (![self refuse:t what:@"surface stand-in"]) {
             o->object = [device newTextureWithDescriptor:t];
@@ -3631,10 +3529,8 @@ static void set_attachment(MTLRenderPassAttachmentDescriptor *d, const HvPassAtt
         uint64_t grid[3] = {a.width, a.height, a.depth}, group[3] = {b.width, b.height, b.depth};
         const char *bad = hv_pvg_grid_problem(tag == 202, grid, group, cur_compute.maxTotalThreadsPerThreadgroup);
         if (bad) {
-            [self complain:[NSString stringWithFormat:@"dispatch of %lux%lux%lu groups of %lux%lux%lu: %s (tag %u; its pipeline: at most %lu threads a group, %lu wide, %lu bytes of its own)",
-                            (unsigned long)a.width, (unsigned long)a.height, (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height,
-                            (unsigned long)b.depth, bad, tag, (unsigned long)cur_compute.maxTotalThreadsPerThreadgroup,
-                            (unsigned long)cur_compute.threadExecutionWidth, (unsigned long)cur_compute.staticThreadgroupMemoryLength]];
+            [self complain:[NSString stringWithFormat:@"dispatch of %lux%lux%lu groups of %lux%lux%lu: %s", (unsigned long)a.width, (unsigned long)a.height,
+                            (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth, bad]];
             break;
         }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
@@ -3878,15 +3774,6 @@ static uint32_t info_kinds(uint32_t tag) {
         uint64_t v[3] = {p.maxTotalThreadsPerThreadgroup, p.threadExecutionWidth, p.staticThreadgroupMemoryLength};
         memcpy(out, v, 24);
         out[24] = p.supportIndirectCommandBuffers;
-        static int told; /* macOS 13 sizes some compute groups 32x0: what it was told, and how it asked */
-        if (told++ < 12) {
-            char hex[100];
-            uint32_t n = r.size < 48 ? r.size : 48;
-            for (uint32_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", r.p[i]);
-            hex[2 * n] = 0;
-            fprintf(stderr, "hengevm: pvg-metal: compute pipeline %u: told at most %llu threads a group, %llu wide, %llu bytes of its own (question %u bytes: %s)\n",
-                    ref, v[0], v[1], v[2], r.size, hex);
-        }
         break;
     }
     case 463: { /* heap: where the whole of it is */
